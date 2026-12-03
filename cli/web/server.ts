@@ -22,6 +22,8 @@ function shouldIgnorePath(filePath: string): boolean {
     path.normalize('.next'),
     path.normalize('.nuxt'),
     path.normalize('.cache'),
+    path.normalize('.vader_temp_src'),
+    path.normalize('release'),
     path.normalize('temp'),
     path.normalize('tmp'),
     path.normalize('coverage'),
@@ -143,6 +145,43 @@ function findSourceDirectories(): string[] {
   }
   
   return Array.from(dirs);
+}
+
+function captureProjectSnapshot(): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  const directories = [PROJECT_ROOT];
+
+  while (directories.length > 0) {
+    const directory = directories.pop()!;
+    let entries: string[];
+
+    try {
+      entries = fsSync.readdirSync(directory);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") continue;
+      throw error;
+    }
+
+    for (const entry of entries) {
+      const filePath = path.join(directory, entry);
+      if (shouldIgnorePath(filePath)) continue;
+
+      try {
+        const stat = fsSync.lstatSync(filePath);
+        if (stat.isDirectory()) {
+          directories.push(filePath);
+        } else if (stat.isFile()) {
+          snapshot.set(filePath, `${stat.size}:${stat.mtimeMs}`);
+        }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ENOENT") throw error;
+      }
+    }
+  }
+
+  return snapshot;
 }
 
 async function handleRequestSimple(req: Request) {
@@ -328,18 +367,61 @@ export default async function runDevServer(options: { build?: boolean } = {}) {
     }
   }, 500); // Increased debounce time to 500ms
 
-  // Find and watch source directories
-  const watchDirs = findSourceDirectories();
-  console.log(`👀 Watching directories: ${watchDirs.map(d => path.relative(PROJECT_ROOT, d)).join(', ')}`);
+  let pollTimer: Timer | null = null;
+  if (process.platform === "linux") {
+    let previousSnapshot = captureProjectSnapshot();
+    logger.info("👀 Polling project files for changes (Linux/WSL-compatible)");
+    pollTimer = setInterval(() => {
+      try {
+        const nextSnapshot = captureProjectSnapshot();
+        let changed = false;
 
-  for (const dir of watchDirs) {
-    safeWatch(dir, debouncedBuild);
+        for (const [filePath, signature] of nextSnapshot) {
+          if (previousSnapshot.get(filePath) !== signature) {
+            changed = true;
+            break;
+          }
+        }
+
+        if (!changed) {
+          for (const filePath of previousSnapshot.keys()) {
+            if (!nextSnapshot.has(filePath)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+
+        previousSnapshot = nextSnapshot;
+        if (changed) {
+          logger.info("📁 Project files changed");
+          debouncedBuild();
+        }
+      } catch (error) {
+        logger.error("Failed to check project files for changes:", error);
+      }
+    }, 750);
+  } else {
+    const watchDirs = findSourceDirectories();
+    console.log(`👀 Watching directories: ${watchDirs.map(d => path.relative(PROJECT_ROOT, d)).join(', ')}`);
+
+    for (const dir of watchDirs) {
+      safeWatch(dir, debouncedBuild);
+    }
   }
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
 
   // Handle graceful shutdown
   process.on('SIGINT', () => {
     console.log('\n👋 Shutting down...');
     cleanupWatchers();
+    stopPolling();
     server.stop();
     process.exit(0);
   });
@@ -347,6 +429,7 @@ export default async function runDevServer(options: { build?: boolean } = {}) {
   process.on('SIGTERM', () => {
     console.log('\n👋 Shutting down...');
     cleanupWatchers();
+    stopPolling();
     server.stop();
     process.exit(0);
   });
@@ -355,6 +438,7 @@ export default async function runDevServer(options: { build?: boolean } = {}) {
   process.on('uncaughtException', (err) => {
     logger.error('Uncaught exception:', err);
     cleanupWatchers();
+    stopPolling();
     server.stop();
     process.exit(1);
   });

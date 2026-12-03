@@ -214,7 +214,9 @@ bun run vaderjs linux:dev
 Linux development builds the native host once, launches it directly (without
 creating or installing a `.deb`), and loads the frontend from the configured dev
 server. Frontend changes rebuild and reload in the native window; changes to the
-native C++ host require restarting `linux:dev`.
+native C++ host require restarting `linux:dev`. Linux detects frontend changes
+by polling project files, which also works around recursive filesystem watcher
+limitations in WSL.
 
 ### Production builds
 

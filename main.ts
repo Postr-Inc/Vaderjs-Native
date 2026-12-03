@@ -747,7 +747,7 @@ async function buildSPA(isDev: boolean): Promise<void> {
   logger.step("Building SPA");
   
   // 1. Generate single HTML file
-  await buildSPAHtml();
+  await buildSPAHtml(isDev);
   
   // 2. Build route components separately
   const routeMap = await buildRouteComponents(isDev);
