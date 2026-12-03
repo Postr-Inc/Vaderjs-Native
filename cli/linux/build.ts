@@ -35,6 +35,7 @@ interface LinuxConfig {
     buildProfile?: "Debug" | "Release";
     pkgConfigPackages?: string[];
     port?: number;
+    maintainer?: string;
 }
 
 function logStep(message: string) {
@@ -418,6 +419,318 @@ async function publishLinux(outputBinary: string) {
 
     return releaseBinary;
 }
+
+interface LinuxPackageDetails {
+    name: string;
+    displayName: string;
+    description: string;
+    maintainer: string;
+    debVersion: string;
+    rpmVersion: string;
+    debArch: string;
+    rpmArch: string;
+    binaryName: string;
+}
+
+const PACKAGE_ARCHITECTURES: Record<string, { deb: string; rpm: string }> = {
+    x64: { deb: "amd64", rpm: "x86_64" },
+    arm64: { deb: "arm64", rpm: "aarch64" },
+    arm: { deb: "armhf", rpm: "armv7hl" },
+    ia32: { deb: "i386", rpm: "i686" }
+};
+
+function packageDetails(
+    config: Config,
+    linuxConfig: LinuxConfig,
+    binaryPath: string
+): LinuxPackageDetails {
+    const displayName = (
+        config.app?.name ||
+        linuxConfig.binaryName ||
+        "VaderJSApp"
+    ).trim() || "VaderJSApp";
+    const name = displayName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "vaderjs-app";
+    const rawVersion = config.app?.version?.name || "1.0.0";
+
+    if (!/^[0-9][A-Za-z0-9.+~-]*$/.test(rawVersion)) {
+        throw new Error(
+            `Invalid Linux package version "${rawVersion}". Use a version beginning with a number and containing only letters, numbers, ".", "+", "~", or "-".`
+        );
+    }
+
+    const architecture = PACKAGE_ARCHITECTURES[process.arch];
+    if (!architecture) {
+        throw new Error(
+            `Linux packages are not configured for architecture "${process.arch}".`
+        );
+    }
+
+    const description = (
+        config.app?.description ||
+        `${displayName} desktop application`
+    ).replace(/[\r\n\t]+/g, " ").trim();
+    const maintainer =
+        linuxConfig.maintainer?.replace(/[\r\n\t]+/g, " ").trim() ||
+        "Unknown <unknown@example.invalid>";
+
+    return {
+        name,
+        displayName,
+        description,
+        maintainer,
+        debVersion: rawVersion.replace(/-/g, "~"),
+        rpmVersion: rawVersion.replace(/-/g, "."),
+        debArch: architecture.deb,
+        rpmArch: architecture.rpm,
+        binaryName: path.basename(binaryPath)
+    };
+}
+
+function desktopValue(value: string): string {
+    return value
+        .replace(/\\/g, "\\\\")
+        .replace(/\n/g, "\\n")
+        .replace(/\r/g, "\\r")
+        .replace(/\t/g, "\\t");
+}
+
+function desktopEntry(details: LinuxPackageDetails): string {
+    return [
+        "[Desktop Entry]",
+        "Type=Application",
+        `Name=${desktopValue(details.displayName)}`,
+        `Comment=${desktopValue(details.description)}`,
+        `Exec=${details.binaryName}`,
+        "Terminal=false",
+        "Categories=Utility;",
+        ""
+    ].join("\n");
+}
+
+function rpmSpecValue(value: string): string {
+    return value
+        .replace(/%/g, "%%")
+        .replace(/[\r\n\t]+/g, " ")
+        .trim();
+}
+
+async function commandAvailable(command: string): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+        const child = spawn(command, ["--version"], { stdio: "ignore" });
+
+        child.once("error", error => {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+                resolve(false);
+            } else {
+                reject(error);
+            }
+        });
+
+        child.once("close", code => resolve(code === 0));
+    });
+}
+
+async function createDebPackage(
+    outputBinary: string,
+    releaseDir: string,
+    workDir: string,
+    details: LinuxPackageDetails
+): Promise<string> {
+    const packageRoot = path.join(workDir, "deb-root");
+    const controlDir = path.join(packageRoot, "DEBIAN");
+    const applicationsDir = path.join(
+        packageRoot,
+        "usr",
+        "share",
+        "applications"
+    );
+    const desktopFileName = `${details.name}.desktop`;
+    const controlFile = [
+        `Package: ${details.name}`,
+        `Version: ${details.debVersion}`,
+        `Section: utils`,
+        "Priority: optional",
+        `Architecture: ${details.debArch}`,
+        `Maintainer: ${details.maintainer}`,
+        `Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0`,
+        `Description: ${details.description}`,
+        ""
+    ].join("\n");
+    const packagePath = path.join(
+        releaseDir,
+        `${details.name}_${details.debVersion}_${details.debArch}.deb`
+    );
+
+    await fs.mkdir(controlDir, { recursive: true });
+    await fs.mkdir(applicationsDir, { recursive: true });
+    await fs.mkdir(path.join(packageRoot, "usr", "bin"), {
+        recursive: true
+    });
+    await fs.copyFile(
+        outputBinary,
+        path.join(packageRoot, "usr", "bin", details.binaryName)
+    );
+    await fs.chmod(
+        path.join(packageRoot, "usr", "bin", details.binaryName),
+        0o755
+    );
+    await fs.writeFile(path.join(controlDir, "control"), controlFile, "utf8");
+    await fs.writeFile(
+        path.join(applicationsDir, desktopFileName),
+        desktopEntry(details),
+        "utf8"
+    );
+
+    await runCommand("dpkg-deb", [
+        "--build",
+        "--root-owner-group",
+        packageRoot,
+        packagePath
+    ]);
+
+    return packagePath;
+}
+
+async function createRpmPackage(
+    outputBinary: string,
+    releaseDir: string,
+    workDir: string,
+    details: LinuxPackageDetails
+): Promise<string> {
+    const topDir = path.join(workDir, "rpm");
+    const sourceDir = path.join(topDir, "SOURCES");
+    const specDir = path.join(topDir, "SPECS");
+    const desktopFileName = `${details.name}.desktop`;
+    const sourceBinary = path.join(sourceDir, details.binaryName);
+    const sourceDesktop = path.join(sourceDir, desktopFileName);
+    const specFile = path.join(specDir, `${details.name}.spec`);
+    const spec = [
+        `Name: ${details.name}`,
+        `Version: ${details.rpmVersion}`,
+        "Release: 1%{?dist}",
+        `Summary: ${rpmSpecValue(details.description)}`,
+        "License: LicenseRef-Unknown",
+        `BuildArch: ${details.rpmArch}`,
+        "Requires: gtk3",
+        "Requires: webkit2gtk4.1",
+        "Requires: libsoup3",
+        `Source0: ${details.binaryName}`,
+        `Source1: ${desktopFileName}`,
+        "",
+        `%description`,
+        rpmSpecValue(details.description),
+        "",
+        "%prep",
+        "",
+        "%build",
+        "",
+        "%install",
+        `install -D -m 0755 "%{SOURCE0}" "%{buildroot}/usr/bin/${details.binaryName}"`,
+        `install -D -m 0644 "%{SOURCE1}" "%{buildroot}/usr/share/applications/${desktopFileName}"`,
+        "",
+        "%files",
+        `/usr/bin/${details.binaryName}`,
+        `/usr/share/applications/${desktopFileName}`,
+        ""
+    ].join("\n");
+
+    await fs.mkdir(sourceDir, { recursive: true });
+    await fs.mkdir(specDir, { recursive: true });
+    await fs.mkdir(path.join(topDir, "BUILD"), { recursive: true });
+    await fs.mkdir(path.join(topDir, "BUILDROOT"), { recursive: true });
+    await fs.mkdir(path.join(topDir, "RPMS"), { recursive: true });
+    await fs.mkdir(path.join(topDir, "SRPMS"), { recursive: true });
+    await fs.copyFile(outputBinary, sourceBinary);
+    await fs.writeFile(sourceDesktop, desktopEntry(details), "utf8");
+    await fs.writeFile(specFile, spec, "utf8");
+
+    await runCommand("rpmbuild", [
+        "--define",
+        `_topdir ${topDir}`,
+        "-bb",
+        specFile
+    ]);
+
+    const rpmOutputDir = path.join(topDir, "RPMS", details.rpmArch);
+    const rpmFiles = (await fs.readdir(rpmOutputDir))
+        .filter(file =>
+            file.startsWith(`${details.name}-${details.rpmVersion}-1.`) &&
+            file.endsWith(".rpm")
+        );
+
+    if (rpmFiles.length !== 1) {
+        throw new Error(
+            `Expected one RPM package in ${rpmOutputDir}, found ${rpmFiles.length}.`
+        );
+    }
+
+    const packagePath = path.join(releaseDir, rpmFiles[0]);
+    await fs.copyFile(path.join(rpmOutputDir, rpmFiles[0]), packagePath);
+    return packagePath;
+}
+
+async function packageLinux(outputBinary: string): Promise<string[]> {
+    const config: Config = await loadConfig();
+    const linuxConfig = await getLinuxConfig();
+    const details = packageDetails(config, linuxConfig, outputBinary);
+    const hasDpkgDeb = await commandAvailable("dpkg-deb");
+    const hasRpmBuild = await commandAvailable("rpmbuild");
+    const artifacts: string[] = [];
+
+    if (!hasDpkgDeb && !hasRpmBuild) {
+        throw new Error(
+            "Could not create a Linux installer package: install dpkg-deb (dpkg-dev) and/or rpmbuild (rpm-build), then rerun linux:build."
+        );
+    }
+
+    if (!linuxConfig.maintainer?.trim()) {
+        logInfo(
+            "Set platforms.linux.maintainer to your name and email before publishing the Debian package."
+        );
+    }
+
+    const workDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "vaderjs-linux-packages-")
+    );
+
+    try {
+        await fs.mkdir(RELEASE_DIR, { recursive: true });
+
+        if (hasDpkgDeb) {
+            const debPath = await createDebPackage(
+                outputBinary,
+                RELEASE_DIR,
+                workDir,
+                details
+            );
+            artifacts.push(debPath);
+            logSuccess(`Debian package created: ${debPath}`);
+        } else {
+            logInfo("Skipping .deb: dpkg-deb was not found.");
+        }
+
+        if (hasRpmBuild) {
+            const rpmPath = await createRpmPackage(
+                outputBinary,
+                RELEASE_DIR,
+                workDir,
+                details
+            );
+            artifacts.push(rpmPath);
+            logSuccess(`RPM package created: ${rpmPath}`);
+        } else {
+            logInfo("Skipping .rpm: rpmbuild was not found.");
+        }
+    } finally {
+        await fs.rm(workDir, { recursive: true, force: true });
+    }
+
+    return artifacts;
+}
+
 async function findLinuxProjectDir(root: string): Promise<string> {
   const candidates = [
     root,
@@ -480,6 +793,11 @@ async function findLinuxProjectDir(root: string): Promise<string> {
         );
 
         const releaseBinary = await publishLinux(outputBinary);
+
+        if (!isDev) {
+            logStep("Creating Linux installer packages...");
+            await packageLinux(releaseBinary);
+        }
 
         logSuccess("Linux native build completed.");
 

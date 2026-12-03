@@ -75,6 +75,7 @@ export type PlatformsConfig = {
 export type LinuxConfig = {
   buildProfile?: "Debug" | "Release";
   pkgConfigPackages?: string[];
+  maintainer?: string;
 };
 /* -------------------------------------------------
    Main VaderJS Config

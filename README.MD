@@ -122,7 +122,10 @@ export default {
     windows: {
       sdkVersion: "10.0.19041.0",
       icon: "./public/windows/icon.ico",
-    }
+    },
+    linux: {
+      maintainer: "Your Name <you@example.com>",
+    },
   }
 };
 ```
@@ -160,9 +163,20 @@ bun run vaderjs windows:build
 # Build Android APK/Bundle
 bun run vaderjs android:build
 
+# Build Linux executable and available .deb/.rpm packages
+bun run vaderjs linux:build
+
 # Serve production build
 bun run vaderjs serve
 ```
+
+Linux builds require GTK 3, WebKitGTK 4.1, libsoup 3, a C++ compiler, and `pkg-config`.
+The build produces a `.deb` when `dpkg-deb` is installed and an `.rpm` when `rpmbuild`
+is installed. Install both package tools to produce both formats. These packages declare
+the system WebKitGTK dependencies; they do not bundle the browser runtime. Set
+`platforms.linux.maintainer` to the publisher's name and email before distributing a
+Debian package. If neither `dpkg-deb` nor `rpmbuild` is available, `linux:build` reports
+that a package builder is required rather than silently returning only the executable.
 
 ### Project Management
 

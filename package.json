@@ -1,7 +1,7 @@
 {
     "name": "vaderjs-native",
     "version": "1.0.46",
-    "binaryVersion": "1.0.27",
+    "binaryVersion": "latest",
     "description": "Build Native Applications using Vaderjs framework.",
     "bin": {
         "vaderjs": "./main.ts"
