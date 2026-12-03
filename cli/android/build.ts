@@ -124,6 +124,7 @@ async function patchMainActivity(buildDir: string, APP_ID: string, isDev: boolea
 
   content = content.replace(/private\s+val\s+baseUrl\s*=\s*"[^"]*"/, `private val baseUrl = ${baseUrl}`);
   content = content.replace(/\{\{BASE_URL\}\}/g, baseUrl);
+  content = content.replace(/\{\{DIAGNOSTICS_ENABLED\}\}/g, String(isDev));
   await fs.writeFile(mainActivityPath, content, "utf8");
   logger.success(`✅ MainActivity patched → ${baseUrl} (${isDev ? "DEV" : "PROD"} mode)`);
 }

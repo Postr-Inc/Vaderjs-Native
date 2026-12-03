@@ -106,7 +106,14 @@ export type Config = {
 /* -------------------------------------------------
    defineConfig helper
 ------------------------------------------------- */
+export  function loadConfig(configPath: string): Config {
+  const configModule = require(configPath);
+  const config = configModule.default || configModule;
+  return config;
+}
 
 export default function defineConfig(config: Config): Config {
   return config;
 }
+
+ 
