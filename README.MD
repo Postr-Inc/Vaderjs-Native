@@ -18,8 +18,10 @@ The Windows App SDK is managed by the VaderNative build script.
 ### Linux
 
 Linux builds require a C++ compiler, `pkg-config`, GTK 3, WebKitGTK 4.1, libsoup 3,
-JSON-GLib, and libsecret. Linux secure storage uses the desktop's Secret Service
-(for example, GNOME Keyring or KDE Wallet); it does not fall back to browser storage.
+JSON-GLib, and OpenSSL. Linux secure storage encrypts a per-app local file with
+AES-256-GCM and uses a persistent key supplied through `VADERJS_SECURE_STORE_KEY`.
+No desktop Secret Service is required, and secure storage never falls back to browser
+storage.
 Use a distro whose repositories provide `webkit2gtk-4.1` and `libsoup-3.0` development
 packages. Ubuntu 20.04 (Focal) does not provide these packages in its standard repositories;
 use Ubuntu 24.04 or newer on WSL instead.
@@ -28,7 +30,7 @@ On Ubuntu 24.04 or newer, install the build dependencies with:
 
 ```bash
 sudo apt update
-sudo apt install build-essential cmake git pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjson-glib-dev libsecret-1-dev dpkg-dev
+sudo apt install build-essential cmake git pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjson-glib-dev libssl-dev dpkg-dev
 ```
 
 For WSL, keeping the project under the Linux home directory (for example, `~/projects`)
@@ -40,7 +42,7 @@ source tree is copied from the binary cache only when `binaryVersion` changes, a
 On Fedora:
 
 ```bash
-sudo dnf install gcc-c++ cmake git pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel libsoup3-devel json-glib-devel libsecret-devel rpm-build
+sudo dnf install gcc-c++ cmake git pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel libsoup3-devel json-glib-devel openssl-devel rpm-build
 ```
 
 The WebView C++ wrapper (`webview/webview.h`) is separate from WebKitGTK and is not
@@ -94,7 +96,10 @@ bun run vaderjs init my-app
 cd my-app
 ```
 
-The initializer installs the generated project's dependencies. The following examples show the main app files.
+The initializer offers three starters: a VaderUI/DaisyUI Todo app, a reaction game,
+and a Native Studio showcase. The Todo starter selects VaderUI automatically; choose
+a UI framework for the other starters. The initializer installs the generated project's
+dependencies. The following examples show the main app files.
 
 Create a page such as `app/index.tsx`:
 
@@ -240,17 +245,25 @@ The Windows build creates a single-file executable in `release/`. The Linux buil
 
 Linux exposes filesystem, window, and OS APIs through direct native WebView bindings.
 HTTP requests are performed by libsoup in the application process. Secure storage uses
-libsecret and the desktop Secret Service, which encrypts secrets at rest; without an
-active, reachable Secret Service on the session bus, `secureStore.isAvailable()` returns
-false and secure-store calls fail rather than using localStorage. External links use the
-desktop URI handler, with WSL fallbacks through `wslview` and `explorer.exe`.
-The Linux packages declare GTK, WebKitGTK, libsoup, JSON-GLib, and libsecret as system
+AES-256-GCM to encrypt a per-app file under the user's data directory. The 32-byte key
+must be supplied as 64 hexadecimal characters in `VADERJS_SECURE_STORE_KEY`; generate
+one with `openssl rand -hex 32` and keep the same key for future launches. Without a
+valid key, `secureStore.isAvailable()` returns false and storage calls fail rather than
+using localStorage. External links use the desktop URI handler, with WSL fallbacks
+through `wslview` and `explorer.exe`.
+This protects copied ciphertext when the key is kept separately; processes or users
+that can read the app's environment can also read its key.
+Secrets saved by earlier Linux builds to a Secret Service are not imported automatically.
+The Linux packages declare GTK, WebKitGTK, libsoup, JSON-GLib, and OpenSSL as system
 dependencies rather than embedding the browser runtime. Install `dpkg-deb` to create a
 Debian package and `rpmbuild` to create an RPM. At least one of these tools must be
 available for a production Linux build to finish.
 Linux package and executable names use a `vaderjs-` prefix to avoid collisions with system commands. Production builds embed the frontend resources in the executable and serve them over a local HTTP origin; development builds load the configured dev server.
 The WebView C++ headers are needed only to compile the app; they are not required on
 the end user's machine.
+
+Configure `VADERJS_SECURE_STORE_KEY` in the environment used to launch the Linux app.
+The [Linux wiki](wiki/Linux.md#secure-store-key-setup) includes a headless WSL example.
 
 ## Wiki
 

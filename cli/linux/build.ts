@@ -80,7 +80,7 @@ async function getLinuxConfig(): Promise<LinuxConfig> {
                 "webkit2gtk-4.1",
                 "libsoup-3.0",
                 "json-glib-1.0",
-                "libsecret-1",
+                "openssl",
                 ...(linuxConfig.pkgConfigPackages || [])
             ])
         ]
@@ -296,13 +296,25 @@ async function patchNativeSource(projectDir: string) {
         "#include <libsoup/soup.h>",
         "#include <gio/gio.h>",
         "#include <json-glib/json-glib.h>",
-        "#include <libsecret/secret.h>",
+        "#include <openssl/crypto.h>",
+        "#include <openssl/evp.h>",
+        "#include <openssl/rand.h>",
+        "#include <glib/gstdio.h>",
         "#include \"resources.h\"",
+        "#include <array>",
+        "#include <cerrno>",
         "#include <cmath>",
+        "#include <cstdlib>",
+        "#include <cstring>",
+        "#include <fcntl.h>",
+        "#include <fstream>",
         "#include <iostream>",
+        "#include <iterator>",
         "#include <limits>",
         "#include <memory>",
         "#include <stdexcept>",
+        "#include <sys/stat.h>",
+        "#include <unistd.h>",
         "#include <vector>"
     ];
     const missingNativeIncludes = nativeIncludes.filter(
@@ -314,6 +326,7 @@ async function patchNativeSource(projectDir: string) {
             `#include <webview/webview.h>\n${missingNativeIncludes.join("\n")}`
         );
     }
+    source = source.replace("#include <libsecret/secret.h>", "");
 
     const appIdDefinition = `#define VADER_APP_ID "${escapedAppId}"`;
     const appIdDefinitions = source.match(/^#define VADER_APP_ID .*$/gm) || [];
@@ -512,66 +525,370 @@ static std::string linuxOpenExternal(std::string target, bool reveal) {
 }
 `.trim();
 
+    const linuxSecureStoreCryptoSource = `
+struct LinuxSecureStoreKey {
+    std::array<unsigned char, 32> bytes{};
+    ~LinuxSecureStoreKey() {
+        OPENSSL_cleanse(bytes.data(), bytes.size());
+    }
+};
+
+static int linuxHexValue(char value) {
+    if (value >= '0' && value <= '9') return value - '0';
+    if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+    if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+    return -1;
+}
+
+static LinuxSecureStoreKey linuxSecureStoreKey() {
+    const char* encoded = std::getenv("VADERJS_SECURE_STORE_KEY");
+    if (!encoded || std::strlen(encoded) != 64) {
+        throw std::runtime_error(
+            "Set VADERJS_SECURE_STORE_KEY to a persistent 64-character hexadecimal key."
+        );
+    }
+
+    LinuxSecureStoreKey key;
+    for (std::size_t index = 0; index < key.bytes.size(); ++index) {
+        const int high = linuxHexValue(encoded[index * 2]);
+        const int low = linuxHexValue(encoded[index * 2 + 1]);
+        if (high < 0 || low < 0) {
+            throw std::runtime_error(
+                "VADERJS_SECURE_STORE_KEY must contain only hexadecimal characters."
+            );
+        }
+        key.bytes[index] = static_cast<unsigned char>((high << 4) | low);
+    }
+    return key;
+}
+
+static fs::path linuxSecureStorePath() {
+    return fs::path(g_get_user_data_dir()) / VADER_APP_ID / "secure-store.bin";
+}
+
+static std::string readLinuxSecureStoreFile(const fs::path& path) {
+    const int descriptor = open(
+        path.c_str(),
+        O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+    );
+    if (descriptor < 0) {
+        if (errno == ENOENT) {
+            return "";
+        }
+        throw std::runtime_error(
+            "Unable to open secure store: " + std::string(std::strerror(errno))
+        );
+    }
+
+    struct stat status {};
+    if (fstat(descriptor, &status) != 0 ||
+        !S_ISREG(status.st_mode) ||
+        status.st_uid != getuid() ||
+        status.st_size == 0 ||
+        status.st_size < 0 ||
+        status.st_size > 16 * 1024 * 1024) {
+        close(descriptor);
+        throw std::runtime_error("Secure store file is invalid or too large.");
+    }
+    if (fchmod(descriptor, 0600) != 0) {
+        close(descriptor);
+        throw std::runtime_error("Unable to restrict secure store file permissions.");
+    }
+
+    std::string content(static_cast<std::size_t>(status.st_size), '\\0');
+    std::size_t offset = 0;
+    while (offset < content.size()) {
+        const ssize_t count = read(
+            descriptor,
+            &content[offset],
+            content.size() - offset
+        );
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            close(descriptor);
+            throw std::runtime_error("Unable to read secure store file.");
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    close(descriptor);
+    return content;
+}
+
+static std::string decryptLinuxSecureStore(
+    const std::string& encrypted,
+    const LinuxSecureStoreKey& key
+) {
+    constexpr std::size_t headerSize = 8;
+    constexpr std::size_t nonceSize = 12;
+    constexpr std::size_t tagSize = 16;
+    if (encrypted.size() < headerSize + nonceSize + tagSize ||
+        encrypted.compare(0, headerSize, "VJSSEC01") != 0) {
+        throw std::runtime_error("Secure store file has an invalid format.");
+    }
+
+    const std::size_t cipherSize =
+        encrypted.size() - headerSize - nonceSize - tagSize;
+    if (cipherSize > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Secure store file is too large.");
+    }
+
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> context(
+        EVP_CIPHER_CTX_new(),
+        EVP_CIPHER_CTX_free
+    );
+    if (!context ||
+        EVP_DecryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+        EVP_CIPHER_CTX_ctrl(
+            context.get(),
+            EVP_CTRL_GCM_SET_IVLEN,
+            nonceSize,
+            nullptr
+        ) != 1 ||
+        EVP_DecryptInit_ex(
+            context.get(),
+            nullptr,
+            nullptr,
+            key.bytes.data(),
+            reinterpret_cast<const unsigned char*>(encrypted.data() + headerSize)
+        ) != 1) {
+        throw std::runtime_error("Unable to initialize secure store decryption.");
+    }
+
+    int associatedDataSize = 0;
+    if (EVP_DecryptUpdate(
+            context.get(),
+            nullptr,
+            &associatedDataSize,
+            reinterpret_cast<const unsigned char*>("VJSSEC01"),
+            headerSize
+        ) != 1 ||
+        EVP_DecryptUpdate(
+            context.get(),
+            nullptr,
+            &associatedDataSize,
+            reinterpret_cast<const unsigned char*>(VADER_APP_ID),
+            std::strlen(VADER_APP_ID)
+        ) != 1) {
+        throw std::runtime_error("Unable to authenticate secure store metadata.");
+    }
+
+    std::string plaintext(cipherSize + 16, '\\0');
+    int plaintextSize = 0;
+    int finalSize = 0;
+    if (EVP_DecryptUpdate(
+            context.get(),
+            reinterpret_cast<unsigned char*>(&plaintext[0]),
+            &plaintextSize,
+            reinterpret_cast<const unsigned char*>(
+                encrypted.data() + headerSize + nonceSize
+            ),
+            static_cast<int>(cipherSize)
+        ) != 1 ||
+        EVP_CIPHER_CTX_ctrl(
+            context.get(),
+            EVP_CTRL_GCM_SET_TAG,
+            tagSize,
+            const_cast<char*>(encrypted.data() + encrypted.size() - tagSize)
+        ) != 1 ||
+        EVP_DecryptFinal_ex(
+            context.get(),
+            reinterpret_cast<unsigned char*>(&plaintext[0]) + plaintextSize,
+            &finalSize
+        ) != 1) {
+        throw std::runtime_error(
+            "Secure store authentication failed; check the key or file integrity."
+        );
+    }
+    plaintext.resize(static_cast<std::size_t>(plaintextSize + finalSize));
+    return plaintext;
+}
+
+static std::string loadLinuxSecureStore() {
+    const std::string encrypted = readLinuxSecureStoreFile(linuxSecureStorePath());
+    if (encrypted.empty()) {
+        return "{}";
+    }
+    const LinuxSecureStoreKey key = linuxSecureStoreKey();
+    return decryptLinuxSecureStore(encrypted, key);
+}
+
+static std::string encryptLinuxSecureStore(
+    const std::string& plaintext,
+    const LinuxSecureStoreKey& key
+) {
+    constexpr std::size_t nonceSize = 12;
+    constexpr std::size_t tagSize = 16;
+    constexpr std::size_t maxFileSize = 16 * 1024 * 1024;
+    constexpr std::size_t fileOverhead = 8 + nonceSize + tagSize;
+    if (plaintext.size() > maxFileSize - fileOverhead) {
+        throw std::runtime_error("Secure store data is too large.");
+    }
+    if (plaintext.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error("Secure store data is too large.");
+    }
+
+    std::array<unsigned char, nonceSize> nonce{};
+    std::array<unsigned char, tagSize> tag{};
+    if (RAND_bytes(nonce.data(), nonce.size()) != 1) {
+        throw std::runtime_error("Unable to generate secure store nonce.");
+    }
+
+    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> context(
+        EVP_CIPHER_CTX_new(),
+        EVP_CIPHER_CTX_free
+    );
+    if (!context ||
+        EVP_EncryptInit_ex(context.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
+        EVP_CIPHER_CTX_ctrl(
+            context.get(),
+            EVP_CTRL_GCM_SET_IVLEN,
+            nonceSize,
+            nullptr
+        ) != 1 ||
+        EVP_EncryptInit_ex(
+            context.get(),
+            nullptr,
+            nullptr,
+            key.bytes.data(),
+            nonce.data()
+        ) != 1) {
+        throw std::runtime_error("Unable to initialize secure store encryption.");
+    }
+
+    int associatedDataSize = 0;
+    if (EVP_EncryptUpdate(
+            context.get(),
+            nullptr,
+            &associatedDataSize,
+            reinterpret_cast<const unsigned char*>("VJSSEC01"),
+            8
+        ) != 1 ||
+        EVP_EncryptUpdate(
+            context.get(),
+            nullptr,
+            &associatedDataSize,
+            reinterpret_cast<const unsigned char*>(VADER_APP_ID),
+            std::strlen(VADER_APP_ID)
+        ) != 1) {
+        throw std::runtime_error("Unable to authenticate secure store metadata.");
+    }
+
+    std::string ciphertext(plaintext.size() + 16, '\\0');
+    int ciphertextSize = 0;
+    int finalSize = 0;
+    if (EVP_EncryptUpdate(
+            context.get(),
+            reinterpret_cast<unsigned char*>(&ciphertext[0]),
+            &ciphertextSize,
+            reinterpret_cast<const unsigned char*>(plaintext.data()),
+            static_cast<int>(plaintext.size())
+        ) != 1 ||
+        EVP_EncryptFinal_ex(
+            context.get(),
+            reinterpret_cast<unsigned char*>(&ciphertext[0]) + ciphertextSize,
+            &finalSize
+        ) != 1 ||
+        EVP_CIPHER_CTX_ctrl(
+            context.get(),
+            EVP_CTRL_GCM_GET_TAG,
+            tagSize,
+            tag.data()
+        ) != 1) {
+        throw std::runtime_error("Unable to encrypt secure store data.");
+    }
+    ciphertext.resize(static_cast<std::size_t>(ciphertextSize + finalSize));
+
+    std::string output("VJSSEC01", 8);
+    output.append(reinterpret_cast<const char*>(nonce.data()), nonce.size());
+    output += ciphertext;
+    output.append(reinterpret_cast<const char*>(tag.data()), tag.size());
+    return output;
+}
+
+static void saveLinuxSecureStore(const std::string& json) {
+    const LinuxSecureStoreKey key = linuxSecureStoreKey();
+    const std::string encrypted = encryptLinuxSecureStore(json, key);
+    const fs::path path = linuxSecureStorePath();
+    const fs::path directory = path.parent_path();
+    if (g_mkdir_with_parents(directory.c_str(), 0700) != 0 ||
+        g_chmod(directory.c_str(), 0700) != 0) {
+        throw std::runtime_error(
+            "Unable to create secure store directory: " +
+            std::string(std::strerror(errno))
+        );
+    }
+
+    std::string temporaryPath = path.string() + ".tmpXXXXXX";
+    std::vector<char> temporaryName(
+        temporaryPath.begin(),
+        temporaryPath.end()
+    );
+    temporaryName.push_back('\\0');
+    const int descriptor = g_mkstemp_full(
+        temporaryName.data(),
+        O_WRONLY | O_CLOEXEC,
+        0600
+    );
+    if (descriptor < 0) {
+        throw std::runtime_error(
+            "Unable to create secure store file: " +
+            std::string(std::strerror(errno))
+        );
+    }
+
+    bool open = true;
+    try {
+        std::size_t offset = 0;
+        while (offset < encrypted.size()) {
+            const ssize_t count = write(
+                descriptor,
+                encrypted.data() + offset,
+                encrypted.size() - offset
+            );
+            if (count < 0 && errno == EINTR) {
+                continue;
+            }
+            if (count <= 0) {
+                throw std::runtime_error("Unable to write secure store file.");
+            }
+            offset += static_cast<std::size_t>(count);
+        }
+        const int flushResult = fsync(descriptor);
+        const int closeResult = close(descriptor);
+        open = false;
+        if (flushResult != 0 || closeResult != 0) {
+            throw std::runtime_error("Unable to flush secure store file.");
+        }
+        if (g_rename(temporaryName.data(), path.c_str()) != 0) {
+            throw std::runtime_error(
+                "Unable to publish secure store file: " +
+                std::string(std::strerror(errno))
+            );
+        }
+    } catch (...) {
+        if (open) {
+            close(descriptor);
+        }
+        g_unlink(temporaryName.data());
+        throw;
+    }
+}
+`.trim();
+
     const linuxSecureStoreAvailabilitySource = `
 static bool linuxSecureStoreAvailable() {
-    GError* serviceError = nullptr;
-    SecretService* service = secret_service_get_sync(
-        SECRET_SERVICE_OPEN_SESSION,
-        nullptr,
-        &serviceError
-    );
-    const bool serviceOpened = service && !serviceError;
-    if (serviceError) {
-        g_error_free(serviceError);
-    }
-    if (service) {
-        g_object_unref(service);
-    }
-    if (!serviceOpened) {
+    const char* encoded = std::getenv("VADERJS_SECURE_STORE_KEY");
+    if (!encoded || std::strlen(encoded) != 64) {
         return false;
     }
-
-    GError* error = nullptr;
-    GDBusConnection* connection = g_bus_get_sync(
-        G_BUS_TYPE_SESSION,
-        nullptr,
-        &error
-    );
-    if (!connection) {
-        if (error) {
-            g_error_free(error);
+    for (std::size_t index = 0; index < 64; ++index) {
+        if (linuxHexValue(encoded[index]) < 0) {
+            return false;
         }
-        return false;
     }
-
-    GVariant* ownerResult = g_dbus_connection_call_sync(
-        connection,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-        "NameHasOwner",
-        g_variant_new("(s)", "org.freedesktop.secrets"),
-        G_VARIANT_TYPE("(b)"),
-        G_DBUS_CALL_FLAGS_NONE,
-        -1,
-        nullptr,
-        &error
-    );
-    g_object_unref(connection);
-    if (!ownerResult || error) {
-        if (ownerResult) {
-            g_variant_unref(ownerResult);
-        }
-        if (error) {
-            g_error_free(error);
-        }
-        return false;
-    }
-
-    gboolean available = FALSE;
-    g_variant_get(ownerResult, "(b)", &available);
-    g_variant_unref(ownerResult);
-    return available;
+    return true;
 }
 `.trim();
 
@@ -884,75 +1201,7 @@ static void startLinuxHttpRequest(
     }
 }
 
-static const SecretSchema VADER_SECRET_SCHEMA = {
-    "org.vaderjs.NativeSecureStore",
-    SECRET_SCHEMA_NONE,
-    {
-        { "application", SECRET_SCHEMA_ATTRIBUTE_STRING },
-        { "slot", SECRET_SCHEMA_ATTRIBUTE_STRING }
-    },
-    0,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr,
-    nullptr
-};
-
-static std::string loadLinuxSecureStore() {
-    GError* error = nullptr;
-    gchar* password = secret_password_lookup_sync(
-        &VADER_SECRET_SCHEMA,
-        nullptr,
-        &error,
-        "application",
-        VADER_APP_ID,
-        "slot",
-        "values",
-        nullptr
-    );
-    if (error) {
-        const std::string message = error->message;
-        g_error_free(error);
-        throw std::runtime_error(message);
-    }
-    if (!password) {
-        return "{}";
-    }
-
-    std::string result(password);
-    secret_password_free(password);
-    return result;
-}
-
-static void saveLinuxSecureStore(const std::string& json) {
-    GError* error = nullptr;
-    const gboolean saved = secret_password_store_sync(
-        &VADER_SECRET_SCHEMA,
-        SECRET_COLLECTION_DEFAULT,
-        "VaderJS secure storage",
-        json.c_str(),
-        nullptr,
-        &error,
-        "application",
-        VADER_APP_ID,
-        "slot",
-        "values",
-        nullptr
-    );
-    if (!saved) {
-        const std::string message = error
-            ? error->message
-            : "Unable to access the system secret store.";
-        if (error) {
-            g_error_free(error);
-        }
-        throw std::runtime_error(message);
-    }
-}
-
+${linuxSecureStoreCryptoSource}
 ${linuxSecureStoreAvailabilitySource}
 
 static std::string handleLinuxSecureStore(const std::string& requestText) {
@@ -965,7 +1214,7 @@ static std::string handleLinuxSecureStore(const std::string& requestText) {
         }
         if (!linuxSecureStoreAvailable()) {
             throw std::runtime_error(
-                "No system Secret Service is available for secure storage."
+                "Set VADERJS_SECURE_STORE_KEY to a persistent 64-character hexadecimal key."
             );
         }
 
@@ -1211,6 +1460,18 @@ static void bindLinuxNativeApis(webview::webview& view) {
         );
     }
 
+    const secureStoreImplementationPattern =
+        /(?:static const SecretSchema VADER_SECRET_SCHEMA = \{|struct LinuxSecureStoreKey \{)[\s\S]*?(?=static bool linuxSecureStoreAvailable\(\))/;
+    if (!secureStoreImplementationPattern.test(source)) {
+        throw new Error(
+            "Linux native bridge is missing its secure-store implementation."
+        );
+    }
+    source = source.replace(
+        secureStoreImplementationPattern,
+        `${linuxSecureStoreCryptoSource}\n\n`
+    );
+
     const secureStoreAvailabilityPattern =
         /static bool linuxSecureStoreAvailable\(\) \{[\s\S]*?\n\}/;
     if (!secureStoreAvailabilityPattern.test(source)) {
@@ -1222,6 +1483,11 @@ static void bindLinuxNativeApis(webview::webview& view) {
         secureStoreAvailabilityPattern,
         linuxSecureStoreAvailabilitySource
     );
+    source = source.replace(
+        "No system Secret Service is available for secure storage.",
+        "Set VADERJS_SECURE_STORE_KEY to a persistent 64-character hexadecimal key."
+    );
+    source = source.replace("#include <libsecret/secret.h>", "");
 
     if (!source.includes("webview::webview w(true, nullptr);")) {
         throw new Error("Linux native template is missing its WebView instance.");
@@ -1721,7 +1987,7 @@ async function createDebPackage(
         "Priority: optional",
         `Architecture: ${details.debArch}`,
         `Maintainer: ${details.maintainer}`,
-        `Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjson-glib-1.0-0, libsecret-1-0`,
+        `Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjson-glib-1.0-0, libssl3 | libssl3t64`,
         `Description: ${details.description}`,
         ""
     ].join("\n");
@@ -1784,7 +2050,7 @@ async function createRpmPackage(
         "Requires: webkit2gtk4.1",
         "Requires: libsoup3",
         "Requires: json-glib",
-        "Requires: libsecret",
+        "Requires: openssl-libs",
         `Source0: ${details.binaryName}`,
         `Source1: ${desktopFileName}`,
         "",

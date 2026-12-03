@@ -5,7 +5,7 @@ import { Glob } from "bun";
 import { loadConfig } from "../../main"; 
 
 const PROJECT_ROOT = process.cwd();
-const BUILD_DIR = path.join(PROJECT_ROOT, "build", "windows-src");
+const BUILD_DIR = path.join(PROJECT_ROOT, "build", "windows-src", "windows");
 
 export default async function openWinApp(isDebug = true) {
   const config = await loadConfig();
@@ -13,14 +13,20 @@ export default async function openWinApp(isDebug = true) {
   const binDir = path.join(BUILD_DIR, appFolderName, appFolderName, "bin"); 
 
   const pattern = isDebug
-    ? `**/Debug/**/win-*/${config.app.name}.exe`
-    : `**/Release/**/win-*/${config.app.name}.exe`;
+    ? `**/Debug/**/${config.app.name}.exe`
+    : `**/Release/**/${config.app.name}.exe`;
 
-  const glob = new Glob(pattern, { cwd: binDir, absolute: true, onlyFiles: true });
+  const glob = new Glob(pattern);
   const matches: string[] = [];
-  for await (const file of glob.scan(".")) { matches.push(file); }
+  for await (const file of glob.scan({ cwd: binDir, absolute: true, onlyFiles: true })) {
+    matches.push(file);
+  }
 
-  if (!matches.length) return console.error("❌ No executable found");
+  if (!matches.length) {
+    throw new Error(
+      `No ${isDebug ? "Debug" : "Release"} Windows executable found under ${binDir}.`
+    );
+  }
 
   const exePath = matches.sort().reverse()[0];
   const exeDir = path.dirname(exePath);

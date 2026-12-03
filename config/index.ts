@@ -74,7 +74,7 @@ export type PlatformsConfig = {
 
 export type LinuxConfig = {
   buildProfile?: "Debug" | "Release";
-  /** Additional pkg-config packages; core GTK, WebKitGTK, libsoup, JSON-GLib, and libsecret packages are always included. */
+  /** Additional pkg-config packages; core GTK, WebKitGTK, libsoup, JSON-GLib, and OpenSSL packages are always included. */
   pkgConfigPackages?: string[];
   maintainer?: string;
 };

@@ -3,7 +3,7 @@
 ## Build and run
 
 Linux development requires Bun, a C++ compiler, `pkg-config`, GTK 3, WebKitGTK
-4.1, libsoup 3, JSON-GLib, and libsecret. See the [Linux requirements in the
+4.1, libsoup 3, JSON-GLib, and OpenSSL. See the [Linux requirements in the
 README](../README.md#linux) for distro-specific package commands.
 
 From the project directory:
@@ -35,19 +35,40 @@ Windows/Android `postMessage` bridge.
 - **Filesystem:** `Vader.FS` provides native file and directory operations.
 - **HTTP:** `Vader.nativeHttp()` uses libsoup in the application process.
   Linux also routes the global `fetch` override through that native HTTP layer.
-- **Secure storage:** `Vader.secureStore` uses libsecret and the session-bus
-  Secret Service, such as GNOME Keyring or KDE Wallet. If the service is not
-  available, `isAvailable()` returns `false` and storage calls fail; secrets
-  are never silently moved to `localStorage`.
+- **Secure storage:** `Vader.secureStore` encrypts a per-app local file with
+  AES-256-GCM. It requires the persistent 32-byte key in
+  `VADERJS_SECURE_STORE_KEY`; no desktop or Secret Service is needed. If the key
+  is missing or invalid, `isAvailable()` returns `false` and storage calls fail.
 - **App integration:** `Vader.App` exposes native window operations, external
   links, and file-manager reveal actions. If the desktop URI handler cannot
   launch a link, WSL tries `wslview` and `explorer.exe`; other Linux systems try
   `xdg-open`.
 
-In WSL, an error saying `org.freedesktop.secrets` is not provided by any
-`.service` files means there is no Secret Service provider available to the
-current session. Secure-storage checks should be skipped until a provider is
-installed and running.
+## Secure Store key setup
+
+The Linux Secure Store does not require a desktop or a Secret Service. Generate a
+32-byte key once and preserve it securely; changing or losing it makes existing
+encrypted data unreadable:
+
+```bash
+openssl rand -hex 32
+```
+
+Set that value in `VADERJS_SECURE_STORE_KEY` in the environment that launches the app.
+For example, in a headless WSL terminal:
+
+```bash
+export VADERJS_SECURE_STORE_KEY='paste-the-same-64-character-key-here'
+bun run vaderjs linux:dev
+```
+
+Keep the key stable across app launches and backups. The app stores ciphertext under
+the user's XDG data directory with restrictive file and directory permissions. Do
+not commit the key or embed it in the application bundle. Without the key,
+`isAvailable()` returns `false` and operations fail rather than using plaintext
+browser storage. This protects copied ciphertext when the key is kept separately;
+it does not protect against a process or user that can read the app's environment.
+Values saved by earlier Linux builds to a Secret Service are not imported automatically.
 
 ## Linux API test screen
 

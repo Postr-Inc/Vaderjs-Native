@@ -8,7 +8,7 @@ import { fetchBinary } from "../binaries/fetch.js";
 import pkg from "../../package.json" assert { type: "json" };
 const PROJECT_ROOT = process.cwd();
 const DIST_DIR = path.join(PROJECT_ROOT, "dist");
-const BUILD_DIR = path.join(PROJECT_ROOT, "build", "windows-src");
+const BUILD_DIR = path.join(PROJECT_ROOT, "build", "windows-src", "windows");
 const RELEASE_DIR = path.join(PROJECT_ROOT, "release");
 
 const templateCache = new Map<string, { mtime: number; content: string }>();
@@ -88,15 +88,8 @@ async function patchMainWindow(isDev: boolean, title: string, projectDir: string
 
     if (!windowsConfig.customMainWindow) {
         if (isDev) {
-            const os = require("os");
-            const interfaces = os.networkInterfaces();
-            let localIP = "127.0.0.1";
-            for (const list of Object.values(interfaces)) {
-                for (const iface of (list as any[]) || []) {
-                    if (iface.family === "IPv4" && !iface.internal) { localIP = iface.address; break; }
-                }
-            }
-            const devUrl = `http://${localIP}:${config.port}/index.html`;
+            const devPort = config.server?.port || 3000;
+            const devUrl = `http://127.0.0.1:${devPort}/index.html`;
             content = content.replace(/WebViewUrl\s*=\s*.*?;/, `WebViewUrl = "${devUrl}";`);
         }
         const titleRegex = /(this\.Title\s*=\s*").*?(")/;
