@@ -376,6 +376,7 @@ export function navigate(path) {
 }
 async function callLinuxNative(name: string, ...args: unknown[]): Promise<any> {
   const binding = (window as any)[name];
+  console.log(binding)
   if (typeof binding !== "function") {
     throw new Error(`Linux native binding "${name}" is unavailable.`);
   }

@@ -33,6 +33,9 @@ sudo apt install build-essential cmake git pkg-config libgtk-3-dev libwebkit2gtk
 
 For WSL, keeping the project under the Linux home directory (for example, `~/projects`)
 avoids Windows-mount permission limitations and is usually faster than building under `/mnt/c`.
+The Linux template in `build/linux-src/linux` is retained between builds. The native
+source tree is copied from the binary cache only when `binaryVersion` changes, and
+`view.cpp` is not rewritten when its patched contents are unchanged.
 
 On Fedora:
 
@@ -238,7 +241,9 @@ The Windows build creates a single-file executable in `release/`. The Linux buil
 Linux exposes filesystem, window, and OS APIs through direct native WebView bindings.
 HTTP requests are performed by libsoup in the application process. Secure storage uses
 libsecret and the desktop Secret Service, which encrypts secrets at rest; without an
-available Secret Service, secure-store calls fail rather than using localStorage.
+active, reachable Secret Service on the session bus, `secureStore.isAvailable()` returns
+false and secure-store calls fail rather than using localStorage. External links use the
+desktop URI handler, with WSL fallbacks through `wslview` and `explorer.exe`.
 The Linux packages declare GTK, WebKitGTK, libsoup, JSON-GLib, and libsecret as system
 dependencies rather than embedding the browser runtime. Install `dpkg-deb` to create a
 Debian package and `rpmbuild` to create an RPM. At least one of these tools must be
@@ -246,6 +251,11 @@ available for a production Linux build to finish.
 Linux package and executable names use a `vaderjs-` prefix to avoid collisions with system commands. Production builds embed the frontend resources in the executable and serve them over a local HTTP origin; development builds load the configured dev server.
 The WebView C++ headers are needed only to compile the app; they are not required on
 the end user's machine.
+
+## Wiki
+
+- [Wiki home](wiki/Home.md)
+- [Linux development and native APIs](wiki/Linux.md)
 
 ## Native logging
 

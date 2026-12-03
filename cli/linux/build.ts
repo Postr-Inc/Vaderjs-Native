@@ -190,24 +190,66 @@ async function copyTemplateTree(sourceDir: string, targetDir: string): Promise<v
     }));
 }
 
+async function hasLinuxTemplateSource(projectDir: string): Promise<boolean> {
+    const candidates = [
+        projectDir,
+        path.join(projectDir, "linux"),
+        path.join(projectDir, "src", "linux")
+    ];
+
+    for (const candidate of candidates) {
+        try {
+            await fs.access(path.join(candidate, "view.cpp"));
+            return true;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw error;
+            }
+        }
+    }
+
+    return false;
+}
+
 async function initLinuxTemplate(projectDir: string) {
+    const versionFile = path.join(projectDir, ".vaderjs-binary-version");
+    let installedVersion = "";
+
+    try {
+        installedVersion = (await fs.readFile(versionFile, "utf8")).trim();
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw error;
+        }
+    }
+
+    const hasExistingSource = await hasLinuxTemplateSource(projectDir);
+    if (installedVersion === pkg.binaryVersion && hasExistingSource) {
+        logInfo(`Using existing Linux template (${pkg.binaryVersion}).`);
+        return;
+    }
+
+    if (!installedVersion && hasExistingSource) {
+        // Preserve build directories created before the version marker existed.
+        await fs.writeFile(versionFile, `${pkg.binaryVersion}\n`, "utf8");
+        logInfo(
+            `Keeping existing Linux template and recording version ${pkg.binaryVersion}.`
+        );
+        return;
+    }
 
     const binaryDir = await fetchBinary(
         "linux",
         pkg.binaryVersion
     );
- 
-
-    logInfo(`Linux template: ${binaryDir}`);
-
-    await fs.mkdir(projectDir, {
-        recursive: true
-    });
+    logInfo(`Refreshing Linux template from ${binaryDir}`);
+    await fs.mkdir(projectDir, { recursive: true });
 
     // Avoid preserving Linux modes when the project is on a WSL Windows mount.
     await copyTemplateTree(binaryDir, projectDir);
+    await fs.writeFile(versionFile, `${pkg.binaryVersion}\n`, "utf8");
 
-    logSuccess("Linux native template initialized.");
+    logSuccess(`Linux native template initialized (${pkg.binaryVersion}).`);
 }
 
 /* --------------------------- Native Source Patching --------------------------- */
@@ -221,10 +263,11 @@ async function patchNativeSource(projectDir: string) {
         "view.cpp"
     );
 
-    let source = await fs.readFile(
+    const originalSource = await fs.readFile(
         sourceCpp,
         "utf8"
     );
+    let source = originalSource;
 
     const title = config.app?.name || "app";
 
@@ -249,24 +292,46 @@ async function patchNativeSource(projectDir: string) {
         );
     }
 
-    source = source.replace(
-        "#include <webview/webview.h>",
-        [
-            "#include <webview/webview.h>",
-            "#include <libsoup/soup.h>",
-            "#include <gio/gio.h>",
-            "#include <json-glib/json-glib.h>",
-            "#include <libsecret/secret.h>",
-            "#include \"resources.h\"",
-            "#include <cmath>",
-            "#include <iostream>",
-            "#include <limits>",
-            "#include <memory>",
-            "#include <stdexcept>",
-            "#include <vector>",
-            `#define VADER_APP_ID "${escapedAppId}"`
-        ].join("\n")
+    const nativeIncludes = [
+        "#include <libsoup/soup.h>",
+        "#include <gio/gio.h>",
+        "#include <json-glib/json-glib.h>",
+        "#include <libsecret/secret.h>",
+        "#include \"resources.h\"",
+        "#include <cmath>",
+        "#include <iostream>",
+        "#include <limits>",
+        "#include <memory>",
+        "#include <stdexcept>",
+        "#include <vector>"
+    ];
+    const missingNativeIncludes = nativeIncludes.filter(
+        include => !source.includes(include)
     );
+    if (missingNativeIncludes.length > 0) {
+        source = source.replace(
+            "#include <webview/webview.h>",
+            `#include <webview/webview.h>\n${missingNativeIncludes.join("\n")}`
+        );
+    }
+
+    const appIdDefinition = `#define VADER_APP_ID "${escapedAppId}"`;
+    const appIdDefinitions = source.match(/^#define VADER_APP_ID .*$/gm) || [];
+    if (appIdDefinitions.length > 0) {
+        let keptDefinition = false;
+        source = source.replace(/^#define VADER_APP_ID .*$/gm, () => {
+            if (keptDefinition) {
+                return "";
+            }
+            keptDefinition = true;
+            return appIdDefinition;
+        });
+    } else {
+        source = source.replace(
+            "#include <webview/webview.h>",
+            `#include <webview/webview.h>\n${appIdDefinition}`
+        );
+    }
 
     const embeddedServerSource = `
 #if !VADER_DEV
@@ -348,6 +413,167 @@ static SoupServer* startEmbeddedResourceServer() {
 }
 #endif
 `;
+
+    const linuxExternalCommandSource = `
+static bool launchExternalCommand(
+    const char* command,
+    const std::string& target
+) {
+    gchar* arguments[] = {
+        const_cast<gchar*>(command),
+        const_cast<gchar*>(target.c_str()),
+        nullptr
+    };
+    GError* error = nullptr;
+    const gboolean launched = g_spawn_async(
+        nullptr,
+        arguments,
+        nullptr,
+        G_SPAWN_SEARCH_PATH,
+        nullptr,
+        nullptr,
+        nullptr,
+        &error
+    );
+    if (error) {
+        g_error_free(error);
+    }
+    return launched;
+}
+`.trim();
+
+    const linuxOpenExternalSource = `
+static std::string linuxOpenExternal(std::string target, bool reveal) {
+    if (target.empty()) {
+        throw std::runtime_error("Target cannot be empty.");
+    }
+
+    if (reveal) {
+        std::error_code error;
+        if (!fs::exists(target, error) || error) {
+            throw std::runtime_error(
+                error ? error.message() : "Path does not exist: " + target
+            );
+        }
+        if (!fs::is_directory(target, error)) {
+            target = fs::path(target).parent_path().string();
+        }
+        if (error) {
+            throw std::runtime_error(error.message());
+        }
+        if (target.empty()) {
+            target = fs::current_path().string();
+        }
+        GError* uriError = nullptr;
+        gchar* uri = g_filename_to_uri(target.c_str(), nullptr, &uriError);
+        if (!uri) {
+            const std::string message =
+                uriError ? uriError->message : "Unable to convert path to URI.";
+            if (uriError) {
+                g_error_free(uriError);
+            }
+            throw std::runtime_error(message);
+        }
+        target = uri;
+        g_free(uri);
+    }
+
+    GError* error = nullptr;
+    const gboolean launched = g_app_info_launch_default_for_uri(
+        target.c_str(),
+        nullptr,
+        &error
+    );
+    if (launched) {
+        return "true";
+    }
+
+    const std::string launchError =
+        error ? error->message : "Unable to open target.";
+    if (error) {
+        g_error_free(error);
+    }
+
+    const bool isWsl =
+        g_getenv("WSL_INTEROP") || g_getenv("WSL_DISTRO_NAME");
+    if (isWsl &&
+        (launchExternalCommand("wslview", target) ||
+         (!reveal && launchExternalCommand("explorer.exe", target)))) {
+        return "true";
+    }
+    if (launchExternalCommand("xdg-open", target)) {
+        return "true";
+    }
+
+    throw std::runtime_error(
+        launchError +
+        " Install a desktop URI handler such as xdg-open, or wslview on WSL."
+    );
+}
+`.trim();
+
+    const linuxSecureStoreAvailabilitySource = `
+static bool linuxSecureStoreAvailable() {
+    GError* serviceError = nullptr;
+    SecretService* service = secret_service_get_sync(
+        SECRET_SERVICE_OPEN_SESSION,
+        nullptr,
+        &serviceError
+    );
+    const bool serviceOpened = service && !serviceError;
+    if (serviceError) {
+        g_error_free(serviceError);
+    }
+    if (service) {
+        g_object_unref(service);
+    }
+    if (!serviceOpened) {
+        return false;
+    }
+
+    GError* error = nullptr;
+    GDBusConnection* connection = g_bus_get_sync(
+        G_BUS_TYPE_SESSION,
+        nullptr,
+        &error
+    );
+    if (!connection) {
+        if (error) {
+            g_error_free(error);
+        }
+        return false;
+    }
+
+    GVariant* ownerResult = g_dbus_connection_call_sync(
+        connection,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        g_variant_new("(s)", "org.freedesktop.secrets"),
+        G_VARIANT_TYPE("(b)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        -1,
+        nullptr,
+        &error
+    );
+    g_object_unref(connection);
+    if (!ownerResult || error) {
+        if (ownerResult) {
+            g_variant_unref(ownerResult);
+        }
+        if (error) {
+            g_error_free(error);
+        }
+        return false;
+    }
+
+    gboolean available = FALSE;
+    g_variant_get(ownerResult, "(b)", &available);
+    g_variant_unref(ownerResult);
+    return available;
+}
+`.trim();
 
     const nativeBridgeSource = `
 struct JsonParserDeleter {
@@ -495,57 +721,9 @@ static std::string linuxListDir(const std::string& path) {
     return names + "]";
 }
 
-static std::string linuxOpenExternal(std::string target, bool reveal) {
-    if (target.empty()) {
-        throw std::runtime_error("Target cannot be empty.");
-    }
+${linuxExternalCommandSource}
 
-    if (reveal) {
-        std::error_code error;
-        if (!fs::exists(target, error) || error) {
-            throw std::runtime_error(
-                error ? error.message() : "Path does not exist: " + target
-            );
-        }
-        if (!fs::is_directory(target, error)) {
-            target = fs::path(target).parent_path().string();
-        }
-        if (error) {
-            throw std::runtime_error(error.message());
-        }
-        if (target.empty()) {
-            target = fs::current_path().string();
-        }
-        GError* uriError = nullptr;
-        gchar* uri = g_filename_to_uri(target.c_str(), nullptr, &uriError);
-        if (!uri) {
-            const std::string message =
-                uriError ? uriError->message : "Unable to convert path to URI.";
-            if (uriError) {
-                g_error_free(uriError);
-            }
-            throw std::runtime_error(message);
-        }
-        target = uri;
-        g_free(uri);
-    }
-
-    GError* error = nullptr;
-    const gboolean launched = g_app_info_launch_default_for_uri(
-        target.c_str(),
-        nullptr,
-        &error
-    );
-    if (!launched) {
-        const std::string message =
-            error ? error->message : "Unable to open target.";
-        if (error) {
-            g_error_free(error);
-        }
-        throw std::runtime_error(message);
-    }
-    return "true";
-}
+${linuxOpenExternalSource}
 
 struct NativeHttpContext {
     webview::webview* view;
@@ -775,22 +953,7 @@ static void saveLinuxSecureStore(const std::string& json) {
     }
 }
 
-static bool linuxSecureStoreAvailable() {
-    GError* error = nullptr;
-    SecretService* service = secret_service_get_sync(
-        SECRET_SERVICE_NONE,
-        nullptr,
-        &error
-    );
-    if (error) {
-        g_error_free(error);
-    }
-    if (!service) {
-        return false;
-    }
-    g_object_unref(service);
-    return true;
-}
+${linuxSecureStoreAvailabilitySource}
 
 static std::string handleLinuxSecureStore(const std::string& requestText) {
     try {
@@ -976,41 +1139,129 @@ static void bindLinuxNativeApis(webview::webview& view) {
     }
 
     source = source.replace(
-        /w\.bind\("(?:readFile|writeFile|getPlatform|listDir)",[\s\S]*?\}\);\s*/g,
-        ""
+        /(^|[^A-Za-z0-9_.])w\.bind\("(?:readFile|writeFile|getPlatform|listDir)",[\s\S]*?\}\s*\);\s*/g,
+        "$1"
     );
 
     if (!source.includes("int main() {")) {
         throw new Error("Linux native template is missing main().");
     }
 
+    const countOccurrences = (text: string) =>
+        source.split(text).length - 1;
+    const bridgeDefinition = "static void bindLinuxNativeApis(";
+    const bridgeDefinitionCount = countOccurrences(bridgeDefinition);
+    // Older binary templates may already contain this bridge.
+    if (bridgeDefinitionCount > 1) {
+        const duplicateBridgeMarkers = [
+            "struct JsonParserDeleter {",
+            "static void startLinuxHttpRequest(",
+            "static std::string handleLinuxSecureStore("
+        ];
+        const hasDuplicateBridgeBlocks = duplicateBridgeMarkers.every(
+            marker => countOccurrences(marker) === bridgeDefinitionCount
+        );
+        const lastBridgeStart = source.lastIndexOf(duplicateBridgeMarkers[0]);
+        const mainIndex = source.indexOf("int main() {");
+
+        if (!hasDuplicateBridgeBlocks || lastBridgeStart >= mainIndex) {
+            throw new Error(
+                "Linux template contains duplicate native bridge code that cannot be safely normalized."
+            );
+        }
+
+        source = source.slice(0, lastBridgeStart) + source.slice(mainIndex);
+    }
+
+    const hasNativeBridge = source.includes(bridgeDefinition);
+    if (hasNativeBridge) {
+        const requiredBridgeSymbols = [
+            "__vaderLinuxReadFile",
+            "__vaderLinuxWriteFile",
+            "__vaderLinuxDeleteFile",
+            "__vaderLinuxListDir",
+            "__vaderLinuxSecureStore",
+            "__vaderLinuxNativeHttp"
+        ];
+        const missingBridgeSymbols = requiredBridgeSymbols.filter(
+            symbol => !source.includes(symbol)
+        );
+        if (missingBridgeSymbols.length > 0) {
+            throw new Error(
+                `Linux template has an incomplete native bridge (missing ${missingBridgeSymbols.join(", ")}).`
+            );
+        }
+    } else {
+        source = source.replace(
+            "int main() {",
+            `${nativeBridgeSource}\nint main() {`
+        );
+    }
+
+    const openExternalPattern =
+        /static std::string linuxOpenExternal\(std::string target, bool reveal\) \{[\s\S]*?\n\}/;
+    if (!openExternalPattern.test(source)) {
+        throw new Error("Linux native bridge is missing linuxOpenExternal().");
+    }
+    source = source.replace(openExternalPattern, linuxOpenExternalSource);
+    if (!source.includes("static bool launchExternalCommand(")) {
+        source = source.replace(
+            linuxOpenExternalSource,
+            `${linuxExternalCommandSource}\n\n${linuxOpenExternalSource}`
+        );
+    }
+
+    const secureStoreAvailabilityPattern =
+        /static bool linuxSecureStoreAvailable\(\) \{[\s\S]*?\n\}/;
+    if (!secureStoreAvailabilityPattern.test(source)) {
+        throw new Error(
+            "Linux native bridge is missing linuxSecureStoreAvailable()."
+        );
+    }
     source = source.replace(
-        "int main() {",
-        `${nativeBridgeSource}\nint main() {`
+        secureStoreAvailabilityPattern,
+        linuxSecureStoreAvailabilitySource
     );
 
     if (!source.includes("webview::webview w(true, nullptr);")) {
         throw new Error("Linux native template is missing its WebView instance.");
     }
 
-    source = source.replace(
-        "webview::webview w(true, nullptr);",
-        "webview::webview w(true, nullptr);\n    bindLinuxNativeApis(w);"
-    );
-
-    const initBlock = /w\.init\(R"\([\s\S]*?\)"\);/;
-    const platformInit =
-        `w.init(R"(window.__VADER_NATIVE_PLATFORM__ = "linux";)");`;
-    if (initBlock.test(source)) {
-        source = source.replace(initBlock, platformInit);
-    } else {
+    const bindCallPattern = /^[ \t]*bindLinuxNativeApis\(w\);[ \t]*\r?\n?/gm;
+    const bindCallCount = (source.match(bindCallPattern) || []).length;
+    if (bindCallCount > 1) {
+        source = source.replace(bindCallPattern, "");
+    }
+    if (bindCallCount !== 1) {
         source = source.replace(
-            "bindLinuxNativeApis(w);",
-            `bindLinuxNativeApis(w);\n    ${platformInit}`
+            "webview::webview w(true, nullptr);",
+            "webview::webview w(true, nullptr);\n    bindLinuxNativeApis(w);"
         );
     }
-    if (!source.includes('window.__VADER_NATIVE_PLATFORM__ = "linux";')) {
-        throw new Error("Failed to inject the Linux platform marker.");
+
+    if (
+        !source.includes('view.bind("getPlatform"') &&
+        !source.includes('w.bind("getPlatform"')
+    ) {
+        source = source.replace(
+            /(^[ \t]*bindLinuxNativeApis\(w\);[ \t]*$)/m,
+            `$1\n    w.bind("getPlatform", [](const std::string&) { return jsonString("linux"); });`
+        );
+    }
+
+    const platformInit =
+        `w.init(R"(window.__VADER_NATIVE_PLATFORM__ = "linux";)");`;
+    const initBlockPattern =
+        /^[ \t]*w\.init\(R"\([\s\S]*?\)"\);[ \t]*\r?\n?/gm;
+    source = source.replace(initBlockPattern, "");
+    source = source.replace(
+        /(^[ \t]*bindLinuxNativeApis\(w\);[ \t]*$)/m,
+        `$1\n    ${platformInit}`
+    );
+    if (
+        (source.match(/window\.__VADER_NATIVE_PLATFORM__/g) || []).length !== 1
+    ) {
+        throw new Error("Failed to inject exactly one Linux platform marker.");
     }
 
     const hasEmbeddedNavigation =
@@ -1106,11 +1357,13 @@ static void bindLinuxNativeApis(webview::webview& view) {
         );
     }
 
-    await fs.writeFile(
-        sourceCpp,
-        source,
-        "utf8"
-    );
+    if (source !== originalSource) {
+        await fs.writeFile(
+            sourceCpp,
+            source,
+            "utf8"
+        );
+    }
 
     logSuccess("Native C++ source patched.");
 }
