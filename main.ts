@@ -434,20 +434,12 @@ function patchHooksUsage(code: string): string {
 }
 
 function publicAssetPlugin() {
-  const assetCache = new Map<string, string>();
-  
   return {
     name: "public-asset-replacer",
     setup(build: any) {
       build.onLoad({ filter: /\.(js|ts|jsx|tsx|html)$/ }, async (args: any) => {
         const stat = await fs.stat(args.path).catch(() => null);
         if (!stat) return null;
-        
-        const cacheKey = `asset-${args.path}`;
-        const cached = assetCache.get(cacheKey);
-        if (cached && stat.mtimeMs <= (await fs.stat(args.path).catch(() => ({ mtimeMs: 0 }))).mtimeMs) {
-          return { contents: cached, loader: getLoader(args.path) };
-        }
         
         let code = await fs.readFile(args.path, "utf8");
         
@@ -470,8 +462,6 @@ function publicAssetPlugin() {
         for (const { match, replacement } of processedAssets) {
           code = code.replace(match, replacement);
         }
-        
-        assetCache.set(cacheKey, code);
         return { contents: code, loader: getLoader(args.path) };
       });
     },
