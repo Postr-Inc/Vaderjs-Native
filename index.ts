@@ -14,6 +14,10 @@ window.nativeHttpResponse = (response) => {
   }
 };
 
+// if on windows swap fetch with nativeHttp for certain requests
+
+
+
 declare global {
   namespace JSX {
     interface IntrinsicElements {
@@ -893,7 +897,7 @@ export const secureStore = (() => {
  * Commits the entire work-in-progress tree to the DOM.
  */
 function commitRoot(): void {
-  deletions.forEach(commitDeletion);
+  deletions.forEach(commitWork);
   commitWork(wipRoot.child);
   currentRoot = wipRoot;
   wipRoot = null;
@@ -944,14 +948,8 @@ function commitDeletion(fiber: Fiber | null): void {
     if (fiber.dom.parentNode) {
       fiber.dom.parentNode.removeChild(fiber.dom);
     }
-    return;
-  }
-
-  let child = fiber.child;
-  while (child) {
-    const sibling = child.sibling;
-    commitDeletion(child);
-    child = sibling;
+  } else if (fiber.child) {
+    commitDeletion(fiber.child);
   }
 }
 
@@ -2401,6 +2399,53 @@ export function platform(): "windows" | "android" | "web" {
   // 3. Fallback to web
   return "web";
 }
+
+
+
+if(platform() === "windows") {
+  // Override fetch for Windows to use the native bridge
+  const originalFetch = window.fetch;
+  const windowsFetch = async (input: RequestInfo, init?: RequestInit): Promise<Response> => {
+    try {
+      const url = typeof input === "string" ? input : input.url;
+      const method = init?.method || (typeof input !== "string" && input.method) || "GET";
+      const headers = init?.headers  || (typeof input !== "string" && input.headers) || {};
+      const body = init?.body || (typeof input !== "string" && input.body) || null;
+      const response = await App._send("http", { url, method, headers: headers, body }); 
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } catch (error) {
+      console.error("Error occurred while fetching data:", error);
+      throw error;
+    }
+  };
+  window.fetch = windowsFetch;
+}else if(platform() === "android") {
+  // Override fetch for Android to use the native bridge
+  const originalFetch = window.fetch;
+  const androidFetch = async (input: RequestInfo, init?: RequestInit): Promise<Response> => {
+    try {
+      const url = typeof input === "string" ? input : input.url;
+      const method = init?.method || (typeof input !== "string" && input.method) || "GET";
+      const headers = init?.headers  || (typeof input !== "string" && input.headers) || {};
+      const body = init?.body || (typeof input !== "string" && input.body) || null;
+      const response =  await window.Android.postFetch(url, method, JSON.stringify(headers), body);
+      return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: response.headers,
+      });
+    } catch (error) {
+      console.error("Error occurred while fetching data:", error);
+      throw error;
+    }
+  };
+  window.fetch = androidFetch;
+}
+
 /**
  * Creates a Vader.js component with automatic prop memoization.
  * @template P - Component props type 
