@@ -374,6 +374,19 @@ export function navigate(path) {
   history.pushState({}, "", path);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
+async function callLinuxNative(name: string, ...args: unknown[]): Promise<any> {
+  const binding = (window as any)[name];
+  if (typeof binding !== "function") {
+    throw new Error(`Linux native binding "${name}" is unavailable.`);
+  }
+
+  const result = await binding(...args);
+  if (result && typeof result === "object" && result.error) {
+    throw new Error(result.error);
+  }
+  return result;
+}
+
 /**
  * Native HTTP function for making HTTP requests via the native layer.
  * @param options 
@@ -386,7 +399,7 @@ export async function nativeHttp(options: {
   body?: any
 }): Promise<{ status: number, body: any }> {
   const id = Math.random().toString(36).substring(2);
-  const platformName = platform(); // "android", "windows", "web"
+  const platformName = platform(); // "android", "windows", "linux", or "web"
 
   return new Promise<any>((resolve, reject) => {
     if (platformName === "android" && window.Android) {
@@ -411,6 +424,36 @@ export async function nativeHttp(options: {
       };
 
       window.Android.nativeHttp(JSON.stringify(request));
+      return;
+    }
+
+    if (platformName === "linux") {
+      const request = {
+        url: options.url,
+        method: options.method ?? "GET",
+        headers: options.headers ?? {},
+        body: options.body ?? null
+      };
+
+      callLinuxNative(
+        "__vaderLinuxNativeHttp",
+        JSON.stringify(request)
+      ).then(response => {
+        if (response?.error) {
+          reject(new Error(response.error));
+          return;
+        }
+
+        let body = response.body;
+        if (typeof body === "string") {
+          try {
+            body = JSON.parse(body);
+          } catch {
+            // Keep non-JSON response bodies as text.
+          }
+        }
+        resolve({ ...response, body });
+      }, reject);
       return;
     }
 
@@ -610,6 +653,7 @@ function isSvgElement(fiber: Fiber): boolean {
 
 const isWebView =
   typeof window !== "undefined" &&
+  platform() === "windows" &&
   window.chrome &&
   window.chrome.webview &&
   typeof window.chrome.webview.postMessage === "function";
@@ -783,9 +827,37 @@ function createAndroidSecureStore() {
   };
 }
 
+function createLinuxSecureStore() {
+  const sendCommand = (
+    subcommand: string,
+    key?: string,
+    value?: any
+  ) => {
+    const request: Record<string, any> = { subcommand };
+    if (key !== undefined) request.key = key;
+    if (value !== undefined) request.value = value;
+    return callLinuxNative(
+      "__vaderLinuxSecureStore",
+      JSON.stringify(request)
+    );
+  };
+
+  return {
+    set: (key: string, value: any) => sendCommand("set", key, value),
+    get: (key: string) => sendCommand("get", key),
+    delete: (key: string) => sendCommand("delete", key),
+    clear: () => sendCommand("clear"),
+    getAll: () => sendCommand("getAll"),
+    isAvailable: () => sendCommand("isAvailable")
+  };
+}
+
 // Final export
 export const secureStore = (() => {
   if (typeof window !== "undefined") {
+    if (platform() === "linux") {
+      return createLinuxSecureStore();
+    }
     if (platform() === "android" && window.Android?.secureStoreSet) {
       return createAndroidSecureStore();
     }
@@ -1534,8 +1606,35 @@ export function usePermission() {
 }
 
 export const App = {
-  // Internal helper to talk to C#
-  _send: function (command, payload = {}) {
+  // Use direct WebView bindings on Linux and WebView2 messages on Windows.
+  _send: function (command: string, payload: Record<string, any> = {}) {
+    if (platform() === "linux") {
+      switch (command) {
+        case "setWindowSize":
+          return callLinuxNative(
+            "__vaderLinuxSetWindowSize",
+            String(payload.width),
+            String(payload.height)
+          );
+        case "closeApp":
+          return callLinuxNative("__vaderLinuxCloseApp");
+        case "openExternal":
+          return callLinuxNative(
+            "__vaderLinuxOpenExternal",
+            String(payload.url || "")
+          );
+        case "showInFolder":
+          return callLinuxNative(
+            "__vaderLinuxShowInFolder",
+            String(payload.path || "")
+          );
+        default:
+          return Promise.reject(
+            new Error(`Unsupported Linux app command "${command}".`)
+          );
+      }
+    }
+
     const id = Math.random().toString(36).substring(2, 9);
     const message = { id, command, ...payload };
 
@@ -1561,6 +1660,10 @@ export const App = {
   openLink: (url) => App._send("openExternal", { url }),
   revealInExplorer: (path) => App._send("showInFolder", { path }),
   openInBrowser: function (url) {
+    if (platform() === "linux") {
+      return callLinuxNative("__vaderLinuxOpenExternal", url);
+    }
+
     window.chrome.webview.postMessage({
       id: "req_" + Date.now(),
       command: "openExternal",
@@ -1576,7 +1679,7 @@ type FS = {
   listDir(path: string): Promise<string[]>
 }
 
-// Request tracker for Windows PostMessage
+// Request tracker for native WebView PostMessage calls
 const pendingRequests = new Map<string, (data: any) => void>();
 
 // Listen for responses from Windows C#
@@ -1586,7 +1689,7 @@ if (typeof window !== "undefined" && window.chrome?.webview) {
 
     if (pendingRequests.has(id)) {
       if (error) {
-        console.error(`C# Error for request ${id}:`, error);
+        console.error(`Native bridge error for request ${id}:`, error);
         pendingRequests.get(id)!(null);
       } else {
         pendingRequests.get(id)!(data);
@@ -1597,9 +1700,9 @@ if (typeof window !== "undefined" && window.chrome?.webview) {
 }
 
 /**
- * Sends a command to the Windows C# backend
+ * Sends a command through the native WebView message bridge
  */
-function callWindows(command: string, args: any): Promise<any> {
+function callPostMessage(command: string, args: any): Promise<any> {
   return new Promise((resolve) => {
     const id = Math.random().toString(36).substring(2, 9);
     pendingRequests.set(id, resolve);
@@ -1633,11 +1736,17 @@ export const FS: FS = {
     const currentPlatform = platform();
 
     try {
+      if (currentPlatform === "linux") {
+        return await callLinuxNative(
+          "__vaderLinuxWriteFile",
+          path,
+          content
+        );
+      }
+
       if (currentPlatform === "windows") {
-        // Use relative path for Windows
-        const relativePath = toRelativePath(path);
-        return await callWindows('writeFile', {
-          path: relativePath,
+        return await callPostMessage('writeFile', {
+          path: toRelativePath(path),
           content
         });
       }
@@ -1663,10 +1772,14 @@ export const FS: FS = {
     const currentPlatform = platform();
 
     try {
+      if (currentPlatform === "linux") {
+        return await callLinuxNative("__vaderLinuxReadFile", path);
+      }
+
       if (currentPlatform === "windows") {
-        // Use relative path for Windows
-        const relativePath = toRelativePath(path);
-        const result = await callWindows('readFile', { path: relativePath });
+        const result = await callPostMessage('readFile', {
+          path: toRelativePath(path)
+        });
         return result === "FILE_NOT_FOUND" ? "" : result;
       }
 
@@ -1700,10 +1813,14 @@ export const FS: FS = {
     const currentPlatform = platform();
 
     try {
+      if (currentPlatform === "linux") {
+        return await callLinuxNative("__vaderLinuxDeleteFile", path);
+      }
+
       if (currentPlatform === "windows") {
-        // Use relative path for Windows
-        const relativePath = toRelativePath(path);
-        return await callWindows('deleteFile', { path: relativePath });
+        return await callPostMessage('deleteFile', {
+          path: toRelativePath(path)
+        });
       }
 
       if (currentPlatform === "android" && window.Android) {
@@ -1727,10 +1844,14 @@ export const FS: FS = {
     const currentPlatform = platform();
 
     try {
+      if (currentPlatform === "linux") {
+        return await callLinuxNative("__vaderLinuxListDir", path);
+      }
+
       if (currentPlatform === "windows") {
-        // Use relative path for Windows
-        const relativePath = toRelativePath(path);
-        const result = await callWindows('listDir', { path: relativePath });
+        const result = await callPostMessage('listDir', {
+          path: toRelativePath(path)
+        });
         return Array.isArray(result) ? result : [];
       }
 
@@ -2384,7 +2505,14 @@ export function update(): void {
   scheduleRender();
 }
 
-export function platform(): "windows" | "android" | "web" {
+export function platform(): "windows" | "android" | "linux" | "web" {
+  if (
+    typeof window !== "undefined" &&
+    (window as any).__VADER_NATIVE_PLATFORM__ === "linux"
+  ) {
+    return "linux";
+  }
+
   // 1. Check for Windows WebView2 (CoreWebView2)
   // This is the most reliable way to detect the WinUI 3 bridge
   if (typeof window !== "undefined" && window.chrome && window.chrome.webview) {
@@ -2444,6 +2572,36 @@ if(platform() === "windows") {
     }
   };
   window.fetch = androidFetch;
+} else if (platform() === "linux") {
+  const linuxFetch = async (
+    input: URL | RequestInfo,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const request = new Request(input, init);
+    const headers = Object.fromEntries(request.headers.entries());
+    const body = request.method === "GET" || request.method === "HEAD"
+      ? null
+      : await request.clone().text();
+    const response = await callLinuxNative(
+      "__vaderLinuxNativeHttp",
+      JSON.stringify({
+        url: request.url,
+        method: request.method,
+        headers,
+        body
+      })
+    );
+    const responseBody = [204, 205, 304].includes(response.status)
+      ? null
+      : response.body;
+
+    return new Response(responseBody, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers
+    });
+  };
+  window.fetch = linuxFetch;
 }
 
 /**
@@ -2557,7 +2715,11 @@ const Vader = {
   ErrorBoundary,
   useErrorBoundary,
   reportError,
-  DevTools
+  DevTools,
+  FS,
+  fs: FS,
+  os: { platform },
+  secureStore
 };
 
 Object.defineProperty(window, "Vader", {

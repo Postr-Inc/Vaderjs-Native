@@ -1,15 +1,25 @@
-import fs from "fs";
-import path from "path";
 import { spawn } from "child_process";
-import { Glob } from "bun";
-import { loadConfig } from "../../main"; 
 
-const PROJECT_ROOT = process.cwd();
-const BUILD_DIR = path.join(PROJECT_ROOT, "build", "linux-src", "linux");
-const RELEASE_DIR = path.join(process.cwd(), "release", "linux", "AppDir", "usr", "bin");
-export default async function openLinuxApp(isDebug = true) {
-  const config = await loadConfig(); 
-  const binDir = path.join(RELEASE_DIR, config.app?.name);
-  const process = spawn(binDir, [], { stdio: "inherit", detached: false });
-  return process;
+export default function openLinuxApp(executablePath: string): void {
+    console.log(`Launching Linux development app: ${executablePath}`);
+
+    const app = spawn(executablePath, [], {
+        stdio: "inherit"
+    });
+
+    app.once("error", error => {
+        console.error(
+            `Failed to launch Linux development app: ${error.message}`
+        );
+        process.exit(1);
+    });
+
+    app.once("close", (code, signal) => {
+        if (signal) {
+            console.log(`Linux development app closed by ${signal}.`);
+        } else {
+            console.log(`Linux development app exited with code ${code}.`);
+        }
+        process.exit(code ?? (signal === "SIGINT" ? 0 : 1));
+    });
 }

@@ -12,6 +12,7 @@ import { androidDev } from "./cli/android/dev.js";
 import { buildAndroid } from "./cli/android/build";
 import { buildWindows } from "./cli/windows/build";
 import openWinApp from "./cli/windows/dev";
+import openLinuxApp from "./cli/linux/dev";
 import { Config } from "./config";
 import linuxBuild from "./cli/linux/build";
 import runDevServer, { runProdServer } from "./cli/web/server";
@@ -635,7 +636,7 @@ async function buildSPAHtml(isDev = false): Promise<void> {
 </head>
 <body>
   <div id="app"></div>
-  <script src="./index.js " type="module"></script>
+  <script src="./index.js" type="module"></script>
   ${isDev ? devClientScript : ""}
 </body>
 </html>`;
@@ -944,7 +945,7 @@ async function main(): Promise<void> {
     },
     'dev': async () => {
       globalThis.isDev = true;
-      await runDevServer("web");
+      await runDevServer();
     },
     'android:dev': async () => {
       await buildAll(true);
@@ -958,7 +959,7 @@ async function main(): Promise<void> {
     'windows:dev': async () => {
       await buildAll(true);
       await buildWindows(true);
-      await runDevServer("web");
+      await runDevServer();
       await openWinApp();
     },
     'windows:build': async () => {
@@ -968,9 +969,9 @@ async function main(): Promise<void> {
     },
     'linux:dev': async () => {
       await buildAll(true);
-      await linuxBuild(true);
-      await runDevServer("web");
-      await runProdServer();
+      const devBinary = await linuxBuild(true);
+      await runDevServer({ build: false });
+      openLinuxApp(devBinary);
     },
     'linux:build': async () => {
       await buildAll(false);
@@ -1003,6 +1004,8 @@ Available commands:
   android:build  Build Android app
   windows:dev    Start Windows development
   windows:build  Build Windows app
+  linux:dev      Start Linux development
+  linux:build    Build Linux packages
     `.trim());
     process.exit(1);
   }

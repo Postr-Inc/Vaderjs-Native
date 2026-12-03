@@ -2,7 +2,7 @@ import path from "path";
 import fsSync from "fs";
 import { serve, FileSystemRouter, glob } from "bun";
 import { logger } from "../logger";
-import { buildAll } from "../../main";
+import { buildAll, loadConfig } from "../../main";
 
 const PROJECT_ROOT = path.join(process.cwd());
 const DIST_DIR = path.join(PROJECT_ROOT, "dist");
@@ -115,16 +115,6 @@ function safeWatch(dir: string, cb: (event: string, filename: string | null) => 
   } catch (err: any) {
     logger.warn(`Failed to watch ${dir}:`, err.message);
     return null;
-  }
-}
-
-async function loadConfig() {
-  try {
-    const configModule = await import(path.join(PROJECT_ROOT, "vaderjs.config.js"));
-    return configModule.default || configModule;
-  } catch {
-    logger.warn("No 'vaderjs.config.js' found, using defaults.");
-    return {};
   }
 }
 
@@ -270,12 +260,14 @@ function cleanupWatchers() {
 }
 
 // DEV SERVER
-export default async function runDevServer() {
+export default async function runDevServer(options: { build?: boolean } = {}) {
   const config = await loadConfig();
 
   // Initial build
-  console.log('🔨 Building project...');
-  await buildAll(true);
+  if (options.build !== false) {
+    console.log('🔨 Building project...');
+    await buildAll(true);
+  }
 
   // Debug build output
   console.log('\n📦 Build output:');
@@ -285,7 +277,7 @@ export default async function runDevServer() {
   }
 
   const clients = new Set<WebSocket>();
-  const port = config.port || 3000;
+  const port = config.server?.port || 3000;
 
   logger.info(`🚀 Starting dev server at http://localhost:${port}`);
   logger.info(`📁 Project root: ${PROJECT_ROOT}`);
@@ -371,7 +363,7 @@ export default async function runDevServer() {
 // PROD SERVER
 export async function runProdServer() {
   const config = await loadConfig();
-  const port = config.port || 3000;
+  const port = config.server?.port || 3000;
 
   logger.info(`🚀 Serving production build from /dist on http://localhost:${port}`);
 

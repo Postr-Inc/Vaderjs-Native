@@ -2,6 +2,7 @@
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
+import { createHash } from "crypto";
 import { spawn } from "child_process";
 
 import { loadConfig } from "../../main";
@@ -52,22 +53,37 @@ function logInfo(message: string) {
 
 /* --------------------------- Configuration --------------------------- */
 
+function linuxPackageIdentifier(value: string): string {
+    const slug = value
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "app";
+
+    return slug.startsWith("vaderjs-")
+        ? slug
+        : `vaderjs-${slug}`;
+}
+
 async function getLinuxConfig(): Promise<LinuxConfig> {
     const config: Config = await loadConfig();
+    const linuxConfig = (config.platforms?.linux || {}) as LinuxConfig;
 
     return {
-        binaryName: config.app?.name || "VaderJSApp",
+        binaryName: config.app?.name || "app",
         compiler: "g++",
         buildProfile: config.platforms?.linux?.buildProfile || "Release",
-        port: config.server.port || 5000,
-
+        ...linuxConfig,
+        port: config.server?.port || 3000,
         pkgConfigPackages: [
-            "gtk+-3.0",
-            "webkit2gtk-4.1",
-            "libsoup-3.0"
-        ],
-
-        ...((config.platforms?.linux || {}) as LinuxConfig)
+            ...new Set([
+                "gtk+-3.0",
+                "webkit2gtk-4.1",
+                "libsoup-3.0",
+                "json-glib-1.0",
+                "libsecret-1",
+                ...(linuxConfig.pkgConfigPackages || [])
+            ])
+        ]
     };
 }
 
@@ -147,6 +163,33 @@ function captureCommand(
 
 /* --------------------------- Template Initialization --------------------------- */
 
+async function copyTemplateTree(sourceDir: string, targetDir: string): Promise<void> {
+    await fs.mkdir(targetDir, { recursive: true });
+
+    const entries = await fs.readdir(sourceDir, { withFileTypes: true });
+    await Promise.all(entries.map(async entry => {
+        if (
+            entry.name === ".ready" ||
+            entry.name === "webview"
+        ) {
+            return;
+        }
+
+        const source = path.join(sourceDir, entry.name);
+        const target = path.join(targetDir, entry.name);
+
+        if (entry.isDirectory()) {
+            await copyTemplateTree(source, target);
+        } else if (entry.isFile()) {
+            await fs.copyFile(source, target);
+        } else if (entry.isSymbolicLink()) {
+            await fs.symlink(await fs.readlink(source), target);
+        } else {
+            throw new Error(`Unsupported entry in Linux template: ${source}`);
+        }
+    }));
+}
+
 async function initLinuxTemplate(projectDir: string) {
 
     const binaryDir = await fetchBinary(
@@ -161,10 +204,8 @@ async function initLinuxTemplate(projectDir: string) {
         recursive: true
     });
 
-    // Copy the original template into a fresh workspace.
-    await fs.cp(binaryDir, projectDir, {
-        recursive: true
-    });
+    // Avoid preserving Linux modes when the project is on a WSL Windows mount.
+    await copyTemplateTree(binaryDir, projectDir);
 
     logSuccess("Linux native template initialized.");
 }
@@ -185,7 +226,7 @@ async function patchNativeSource(projectDir: string) {
         "utf8"
     );
 
-    const title = config.app?.name || "VaderJS App";
+    const title = config.app?.name || "app";
 
     const escapeCppString = (value: string) =>
         value
@@ -195,6 +236,851 @@ async function patchNativeSource(projectDir: string) {
             .replace(/\r/g, "\\r");
 
     const escapedTitle = escapeCppString(title);
+    const escapedAppId = escapeCppString(linuxPackageIdentifier(title));
+
+    source = source.replace(
+        /#include\s*(?:"webview\.h"|<webview\.h>)/,
+        "#include <webview/webview.h>"
+    );
+
+    if (!source.includes("#include <webview/webview.h>")) {
+        throw new Error(
+            "Linux native template is missing its WebView header include."
+        );
+    }
+
+    source = source.replace(
+        "#include <webview/webview.h>",
+        [
+            "#include <webview/webview.h>",
+            "#include <libsoup/soup.h>",
+            "#include <gio/gio.h>",
+            "#include <json-glib/json-glib.h>",
+            "#include <libsecret/secret.h>",
+            "#include \"resources.h\"",
+            "#include <cmath>",
+            "#include <iostream>",
+            "#include <limits>",
+            "#include <memory>",
+            "#include <stdexcept>",
+            "#include <vector>",
+            `#define VADER_APP_ID "${escapedAppId}"`
+        ].join("\n")
+    );
+
+    const embeddedServerSource = `
+#if !VADER_DEV
+static void serveEmbeddedResource(
+    SoupServer*,
+    SoupServerMessage* message,
+    const char* path,
+    GHashTable*,
+    gpointer
+) {
+    std::string resourcePath = path ? path : "/";
+
+    if (resourcePath.empty() || resourcePath == "/") {
+        resourcePath = "index.html";
+    } else if (resourcePath.front() == '/') {
+        resourcePath.erase(0, 1);
+    }
+
+    if (!resourcePath.empty() && resourcePath.back() == '/') {
+        resourcePath += "index.html";
+    }
+
+    const EmbeddedResource* resource = findResource(resourcePath);
+    if (!resource && resourcePath.find('.') == std::string::npos) {
+        resource = findResource("index.html");
+    }
+
+    if (!resource) {
+        static const char notFound[] = "Not Found";
+        soup_server_message_set_status(message, SOUP_STATUS_NOT_FOUND, nullptr);
+        soup_server_message_set_response(
+            message,
+            "text/plain",
+            SOUP_MEMORY_STATIC,
+            notFound,
+            sizeof(notFound) - 1
+        );
+        return;
+    }
+
+    soup_server_message_set_status(message, SOUP_STATUS_OK, nullptr);
+    soup_server_message_set_response(
+        message,
+        resource->mimeType,
+        SOUP_MEMORY_COPY,
+        reinterpret_cast<const char*>(resource->data),
+        resource->size
+    );
+}
+
+static SoupServer* startEmbeddedResourceServer() {
+    SoupServer* server = soup_server_new(nullptr, nullptr);
+    soup_server_add_handler(
+        server,
+        nullptr,
+        serveEmbeddedResource,
+        nullptr,
+        nullptr
+    );
+
+    GError* error = nullptr;
+    if (!soup_server_listen_local(
+            server,
+            0,
+            SOUP_SERVER_LISTEN_IPV4_ONLY,
+            &error
+        )) {
+        std::cerr << "Failed to start embedded frontend server: "
+                  << (error ? error->message : "unknown error")
+                  << std::endl;
+        if (error) {
+            g_error_free(error);
+        }
+        g_object_unref(server);
+        return nullptr;
+    }
+
+    return server;
+}
+#endif
+`;
+
+    const nativeBridgeSource = `
+struct JsonParserDeleter {
+    void operator()(JsonParser* parser) const {
+        g_object_unref(parser);
+    }
+};
+
+static JsonNode* loadJson(const std::string& text, JsonParser* parser) {
+    GError* error = nullptr;
+    if (!json_parser_load_from_data(parser, text.data(), text.size(), &error)) {
+        const std::string message = error ? error->message : "Invalid JSON.";
+        if (error) {
+            g_error_free(error);
+        }
+        throw std::runtime_error(message);
+    }
+    return json_parser_get_root(parser);
+}
+
+static JsonObject* loadJsonObject(
+    const std::string& text,
+    JsonParser* parser
+) {
+    JsonNode* root = loadJson(text, parser);
+    if (!root || !JSON_NODE_HOLDS_OBJECT(root)) {
+        throw std::runtime_error("Expected a JSON object.");
+    }
+    return json_node_get_object(root);
+}
+
+static std::string jsonStringMember(
+    JsonObject* object,
+    const char* member
+) {
+    if (!object || !json_object_has_member(object, member)) {
+        return "";
+    }
+
+    JsonNode* node = json_object_get_member(object, member);
+    if (!JSON_NODE_HOLDS_VALUE(node) ||
+        json_node_get_value_type(node) != G_TYPE_STRING) {
+        return "";
+    }
+    return json_node_get_string(node);
+}
+
+static std::vector<std::string> parseStringArguments(
+    const std::string& params
+) {
+    std::unique_ptr<JsonParser, JsonParserDeleter> parser(json_parser_new());
+    JsonNode* root = loadJson(params, parser.get());
+    if (!root || !JSON_NODE_HOLDS_ARRAY(root)) {
+        throw std::runtime_error("Native function arguments must be an array.");
+    }
+
+    JsonArray* array = json_node_get_array(root);
+    std::vector<std::string> values;
+    const guint length = json_array_get_length(array);
+    values.reserve(length);
+    for (guint index = 0; index < length; ++index) {
+        JsonNode* node = json_array_get_element(array, index);
+        if (!JSON_NODE_HOLDS_VALUE(node) ||
+            json_node_get_value_type(node) != G_TYPE_STRING) {
+            throw std::runtime_error("Native function arguments must be strings.");
+        }
+        values.emplace_back(json_node_get_string(node));
+    }
+    return values;
+}
+
+static std::string requireArgument(
+    const std::vector<std::string>& values,
+    std::size_t index
+) {
+    if (index >= values.size()) {
+        throw std::runtime_error("Missing native function argument.");
+    }
+    return values[index];
+}
+
+static std::string jsonString(const std::string& value) {
+    JsonNode* node = json_node_new(JSON_NODE_VALUE);
+    json_node_set_string(node, value.c_str());
+    JsonGenerator* generator = json_generator_new();
+    json_generator_set_root(generator, node);
+    gsize length = 0;
+    gchar* encoded = json_generator_to_data(generator, &length);
+    std::string result(encoded, length);
+    g_free(encoded);
+    g_object_unref(generator);
+    json_node_free(node);
+    return result;
+}
+
+static std::string serializeJsonNode(JsonNode* node) {
+    JsonGenerator* generator = json_generator_new();
+    json_generator_set_root(generator, node);
+    gsize length = 0;
+    gchar* encoded = json_generator_to_data(generator, &length);
+    std::string result(encoded, length);
+    g_free(encoded);
+    g_object_unref(generator);
+    return result;
+}
+
+static std::string nativeError(const std::string& message) {
+    return "{" + jsonString("error") + ":" + jsonString(message) + "}";
+}
+
+static std::string linuxReadFile(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file.is_open()) {
+        return jsonString("");
+    }
+
+    std::stringstream content;
+    content << file.rdbuf();
+    if (file.bad()) {
+        throw std::runtime_error("Unable to read file: " + path);
+    }
+    return jsonString(content.str());
+}
+
+static std::string linuxListDir(const std::string& path) {
+    std::error_code error;
+    fs::directory_iterator entry(path.empty() ? "." : path, error);
+    if (error) {
+        throw std::runtime_error(error.message());
+    }
+
+    std::string names = "[";
+    bool first = true;
+    const fs::directory_iterator end;
+    for (; entry != end; entry.increment(error)) {
+        if (error) {
+            throw std::runtime_error(error.message());
+        }
+        if (!first) {
+            names += ",";
+        }
+        names += jsonString(entry->path().filename().string());
+        first = false;
+    }
+    return names + "]";
+}
+
+static std::string linuxOpenExternal(std::string target, bool reveal) {
+    if (target.empty()) {
+        throw std::runtime_error("Target cannot be empty.");
+    }
+
+    if (reveal) {
+        std::error_code error;
+        if (!fs::exists(target, error) || error) {
+            throw std::runtime_error(
+                error ? error.message() : "Path does not exist: " + target
+            );
+        }
+        if (!fs::is_directory(target, error)) {
+            target = fs::path(target).parent_path().string();
+        }
+        if (error) {
+            throw std::runtime_error(error.message());
+        }
+        if (target.empty()) {
+            target = fs::current_path().string();
+        }
+        GError* uriError = nullptr;
+        gchar* uri = g_filename_to_uri(target.c_str(), nullptr, &uriError);
+        if (!uri) {
+            const std::string message =
+                uriError ? uriError->message : "Unable to convert path to URI.";
+            if (uriError) {
+                g_error_free(uriError);
+            }
+            throw std::runtime_error(message);
+        }
+        target = uri;
+        g_free(uri);
+    }
+
+    GError* error = nullptr;
+    const gboolean launched = g_app_info_launch_default_for_uri(
+        target.c_str(),
+        nullptr,
+        &error
+    );
+    if (!launched) {
+        const std::string message =
+            error ? error->message : "Unable to open target.";
+        if (error) {
+            g_error_free(error);
+        }
+        throw std::runtime_error(message);
+    }
+    return "true";
+}
+
+struct NativeHttpContext {
+    webview::webview* view;
+    std::string id;
+    SoupSession* session;
+    SoupMessage* message;
+};
+
+struct JsonHeaders {
+    std::string value = "{";
+    bool first = true;
+};
+
+static void appendJsonHeader(
+    const char* name,
+    const char* value,
+    gpointer userData
+) {
+    auto* headers = static_cast<JsonHeaders*>(userData);
+    if (!headers->first) {
+        headers->value += ",";
+    }
+    headers->value += jsonString(name) + ":" + jsonString(value);
+    headers->first = false;
+}
+
+static std::string linuxHttpResponse(
+    SoupMessage* message,
+    GBytes* body
+) {
+    gsize length = 0;
+    const char* bytes = static_cast<const char*>(
+        g_bytes_get_data(body, &length)
+    );
+    const std::string content = bytes
+        ? std::string(bytes, length)
+        : std::string();
+
+    JsonHeaders headers;
+    soup_message_headers_foreach(
+        soup_message_get_response_headers(message),
+        appendJsonHeader,
+        &headers
+    );
+    headers.value += "}";
+
+    const char* reason = soup_message_get_reason_phrase(message);
+    return "{" + jsonString("status") + ":" +
+        std::to_string(soup_message_get_status(message)) + "," +
+        jsonString("statusText") + ":" + jsonString(reason ? reason : "") + "," +
+        jsonString("headers") + ":" + headers.value + "," +
+        jsonString("body") + ":" + jsonString(content) + "}";
+}
+
+static void finishLinuxHttpRequest(
+    GObject* source,
+    GAsyncResult* result,
+    gpointer userData
+) {
+    std::unique_ptr<NativeHttpContext> context(
+        static_cast<NativeHttpContext*>(userData)
+    );
+    GError* error = nullptr;
+    GBytes* body = soup_session_send_and_read_finish(
+        SOUP_SESSION(source),
+        result,
+        &error
+    );
+
+    const std::string response = error
+        ? nativeError(error->message)
+        : body
+            ? linuxHttpResponse(context->message, body)
+            : nativeError("HTTP response body was unavailable.");
+    if (error) {
+        g_error_free(error);
+    }
+    if (body) {
+        g_bytes_unref(body);
+    }
+    context->view->resolve(context->id, 0, response);
+    g_object_unref(context->message);
+    g_object_unref(context->session);
+}
+
+static void startLinuxHttpRequest(
+    webview::webview& view,
+    const std::string& id,
+    const std::string& params
+) {
+    try {
+        const auto args = parseStringArguments(params);
+        std::unique_ptr<JsonParser, JsonParserDeleter> parser(json_parser_new());
+        JsonObject* request = loadJsonObject(requireArgument(args, 0), parser.get());
+        const std::string url = json_object_has_member(request, "url")
+            ? jsonStringMember(request, "url")
+            : "";
+        if (url.empty()) {
+            throw std::runtime_error("HTTP request URL is required.");
+        }
+
+        const std::string method = json_object_has_member(request, "method")
+            ? jsonStringMember(request, "method")
+            : "GET";
+        SoupMessage* message = soup_message_new(method.c_str(), url.c_str());
+        if (!message) {
+            throw std::runtime_error("Invalid HTTP method or URL.");
+        }
+
+        JsonNode* headersNode = json_object_get_member(request, "headers");
+        if (headersNode && JSON_NODE_HOLDS_OBJECT(headersNode)) {
+            JsonObject* headers = json_node_get_object(headersNode);
+            GList* names = json_object_get_members(headers);
+            for (GList* item = names; item; item = item->next) {
+                const char* name = static_cast<const char*>(item->data);
+                const std::string value = jsonStringMember(headers, name);
+                soup_message_headers_append(
+                    soup_message_get_request_headers(message),
+                    name,
+                    value.c_str()
+                );
+            }
+            g_list_free(names);
+        }
+
+        JsonNode* bodyNode = json_object_get_member(request, "body");
+        if (bodyNode && !JSON_NODE_HOLDS_NULL(bodyNode)) {
+            const std::string body = JSON_NODE_HOLDS_VALUE(bodyNode) &&
+                    json_node_get_value_type(bodyNode) == G_TYPE_STRING
+                ? json_node_get_string(bodyNode)
+                : serializeJsonNode(bodyNode);
+            GBytes* bytes = g_bytes_new(body.data(), body.size());
+            const char* contentType = soup_message_headers_get_one(
+                soup_message_get_request_headers(message),
+                "Content-Type"
+            );
+            soup_message_set_request_body_from_bytes(
+                message,
+                contentType ? contentType : "application/json",
+                bytes
+            );
+            g_bytes_unref(bytes);
+        }
+
+        SoupSession* session = soup_session_new();
+        g_object_set(session, "timeout", 60, nullptr);
+        auto* context = new NativeHttpContext{ &view, id, session, message };
+        soup_session_send_and_read_async(
+            session,
+            message,
+            G_PRIORITY_DEFAULT,
+            nullptr,
+            finishLinuxHttpRequest,
+            context
+        );
+    } catch (const std::exception& error) {
+        view.resolve(id, 0, nativeError(error.what()));
+    }
+}
+
+static const SecretSchema VADER_SECRET_SCHEMA = {
+    "org.vaderjs.NativeSecureStore",
+    SECRET_SCHEMA_NONE,
+    {
+        { "application", SECRET_SCHEMA_ATTRIBUTE_STRING },
+        { "slot", SECRET_SCHEMA_ATTRIBUTE_STRING }
+    },
+    0,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr
+};
+
+static std::string loadLinuxSecureStore() {
+    GError* error = nullptr;
+    gchar* password = secret_password_lookup_sync(
+        &VADER_SECRET_SCHEMA,
+        nullptr,
+        &error,
+        "application",
+        VADER_APP_ID,
+        "slot",
+        "values",
+        nullptr
+    );
+    if (error) {
+        const std::string message = error->message;
+        g_error_free(error);
+        throw std::runtime_error(message);
+    }
+    if (!password) {
+        return "{}";
+    }
+
+    std::string result(password);
+    secret_password_free(password);
+    return result;
+}
+
+static void saveLinuxSecureStore(const std::string& json) {
+    GError* error = nullptr;
+    const gboolean saved = secret_password_store_sync(
+        &VADER_SECRET_SCHEMA,
+        SECRET_COLLECTION_DEFAULT,
+        "VaderJS secure storage",
+        json.c_str(),
+        nullptr,
+        &error,
+        "application",
+        VADER_APP_ID,
+        "slot",
+        "values",
+        nullptr
+    );
+    if (!saved) {
+        const std::string message = error
+            ? error->message
+            : "Unable to access the system secret store.";
+        if (error) {
+            g_error_free(error);
+        }
+        throw std::runtime_error(message);
+    }
+}
+
+static bool linuxSecureStoreAvailable() {
+    GError* error = nullptr;
+    SecretService* service = secret_service_get_sync(
+        SECRET_SERVICE_NONE,
+        nullptr,
+        &error
+    );
+    if (error) {
+        g_error_free(error);
+    }
+    if (!service) {
+        return false;
+    }
+    g_object_unref(service);
+    return true;
+}
+
+static std::string handleLinuxSecureStore(const std::string& requestText) {
+    try {
+        std::unique_ptr<JsonParser, JsonParserDeleter> requestParser(json_parser_new());
+        JsonObject* request = loadJsonObject(requestText, requestParser.get());
+        const std::string command = jsonStringMember(request, "subcommand");
+        if (command == "isAvailable") {
+            return linuxSecureStoreAvailable() ? "true" : "false";
+        }
+        if (!linuxSecureStoreAvailable()) {
+            throw std::runtime_error(
+                "No system Secret Service is available for secure storage."
+            );
+        }
+
+        const std::string stored = loadLinuxSecureStore();
+        std::unique_ptr<JsonParser, JsonParserDeleter> storeParser(json_parser_new());
+        JsonObject* store = loadJsonObject(stored, storeParser.get());
+
+        if (command == "getAll") {
+            return serializeJsonNode(json_parser_get_root(storeParser.get()));
+        }
+        if (command == "clear") {
+            GList* keys = json_object_get_members(store);
+            for (GList* item = keys; item; item = item->next) {
+                json_object_remove_member(
+                    store,
+                    static_cast<const char*>(item->data)
+                );
+            }
+            g_list_free(keys);
+            saveLinuxSecureStore(serializeJsonNode(json_parser_get_root(storeParser.get())));
+            return "true";
+        }
+
+        const std::string key = jsonStringMember(request, "key");
+        if (key.empty()) {
+            throw std::runtime_error("Secure storage key cannot be empty.");
+        }
+        if (command == "get") {
+            JsonNode* value = json_object_get_member(store, key.c_str());
+            return value ? serializeJsonNode(value) : "null";
+        }
+        if (command == "set") {
+            JsonNode* value = json_object_get_member(request, "value");
+            if (!value) {
+                throw std::runtime_error("Secure storage value is required.");
+            }
+            json_object_set_member(store, key.c_str(), json_node_copy(value));
+            saveLinuxSecureStore(serializeJsonNode(json_parser_get_root(storeParser.get())));
+            return "true";
+        }
+        if (command == "delete") {
+            const gboolean removed = json_object_has_member(store, key.c_str());
+            if (removed) {
+                json_object_remove_member(store, key.c_str());
+                saveLinuxSecureStore(serializeJsonNode(json_parser_get_root(storeParser.get())));
+            }
+            return removed ? "true" : "false";
+        }
+        throw std::runtime_error("Unsupported secure storage command: " + command);
+    } catch (const std::exception& error) {
+        return nativeError(error.what());
+    }
+}
+
+static void bindLinuxNativeApis(webview::webview& view) {
+    view.bind("getPlatform", [](const std::string&) {
+        return jsonString("linux");
+    });
+    view.bind("__vaderLinuxReadFile", [](const std::string& params) {
+        try {
+            return linuxReadFile(requireArgument(parseStringArguments(params), 0));
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxWriteFile", [](const std::string& params) {
+        try {
+            const auto args = parseStringArguments(params);
+            return std::string(
+                writeFile(requireArgument(args, 0), requireArgument(args, 1))
+                ? "true"
+                : "false"
+            );
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxDeleteFile", [](const std::string& params) {
+        try {
+            std::error_code error;
+            const bool removed = fs::remove(
+                requireArgument(parseStringArguments(params), 0),
+                error
+            );
+            if (error) {
+                throw std::runtime_error(error.message());
+            }
+            return std::string(removed ? "true" : "false");
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxListDir", [](const std::string& params) {
+        try {
+            return linuxListDir(requireArgument(parseStringArguments(params), 0));
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxSetWindowSize", [&view](const std::string& params) {
+        try {
+            const auto args = parseStringArguments(params);
+            const int width = std::stoi(requireArgument(args, 0));
+            const int height = std::stoi(requireArgument(args, 1));
+            if (width <= 0 || height <= 0) {
+                throw std::runtime_error("Window dimensions must be positive.");
+            }
+            view.set_size(width, height, WEBVIEW_HINT_NONE);
+            return std::string("true");
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxCloseApp", [&view](const std::string&) {
+        view.terminate();
+        return std::string("true");
+    });
+    view.bind("__vaderLinuxOpenExternal", [](const std::string& params) {
+        try {
+            return linuxOpenExternal(
+                requireArgument(parseStringArguments(params), 0),
+                false
+            );
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxShowInFolder", [](const std::string& params) {
+        try {
+            return linuxOpenExternal(
+                requireArgument(parseStringArguments(params), 0),
+                true
+            );
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind("__vaderLinuxSecureStore", [](const std::string& params) {
+        try {
+            return handleLinuxSecureStore(
+                requireArgument(parseStringArguments(params), 0)
+            );
+        } catch (const std::exception& error) {
+            return nativeError(error.what());
+        }
+    });
+    view.bind(
+        "__vaderLinuxNativeHttp",
+        [&view](std::string id, std::string params, void*) {
+            startLinuxHttpRequest(view, id, params);
+        },
+        nullptr
+    );
+}
+`;
+
+    if (!source.includes("namespace fs = std::filesystem;")) {
+        throw new Error(
+            "Linux native template is missing its filesystem namespace declaration."
+        );
+    }
+
+    const hasEmbeddedServer =
+        source.includes("serveEmbeddedResource(") &&
+        source.includes("startEmbeddedResourceServer(");
+    if (!hasEmbeddedServer) {
+        source = source.replace(
+            "namespace fs = std::filesystem;",
+            `namespace fs = std::filesystem;\n${embeddedServerSource}`
+        );
+    }
+
+    source = source.replace(
+        /w\.bind\("(?:readFile|writeFile|getPlatform|listDir)",[\s\S]*?\}\);\s*/g,
+        ""
+    );
+
+    if (!source.includes("int main() {")) {
+        throw new Error("Linux native template is missing main().");
+    }
+
+    source = source.replace(
+        "int main() {",
+        `${nativeBridgeSource}\nint main() {`
+    );
+
+    if (!source.includes("webview::webview w(true, nullptr);")) {
+        throw new Error("Linux native template is missing its WebView instance.");
+    }
+
+    source = source.replace(
+        "webview::webview w(true, nullptr);",
+        "webview::webview w(true, nullptr);\n    bindLinuxNativeApis(w);"
+    );
+
+    const initBlock = /w\.init\(R"\([\s\S]*?\)"\);/;
+    const platformInit =
+        `w.init(R"(window.__VADER_NATIVE_PLATFORM__ = "linux";)");`;
+    if (initBlock.test(source)) {
+        source = source.replace(initBlock, platformInit);
+    } else {
+        source = source.replace(
+            "bindLinuxNativeApis(w);",
+            `bindLinuxNativeApis(w);\n    ${platformInit}`
+        );
+    }
+    if (!source.includes('window.__VADER_NATIVE_PLATFORM__ = "linux";')) {
+        throw new Error("Failed to inject the Linux platform marker.");
+    }
+
+    const hasEmbeddedNavigation =
+        source.includes("startEmbeddedResourceServer()") &&
+        source.includes('"http://127.0.0.1:"');
+    const navigationBlock =
+        /std::string path =\s*"file:\/\/"\s*\+\s*fs::absolute\("\$filePath"\)\.string\(\);\s*w\.navigate\(path\);\s*w\.run\(\);/;
+
+    if (!hasEmbeddedNavigation && !navigationBlock.test(source)) {
+        throw new Error(
+            "Linux native template must contain embedded localhost navigation or the legacy $filePath navigation block."
+        );
+    }
+
+    if (!hasEmbeddedNavigation) {
+        source = source.replace(
+            navigationBlock,
+            `SoupServer* embeddedServer = nullptr;
+
+#if VADER_DEV
+    w.navigate(VADER_DEV_URL);
+#else
+    embeddedServer = startEmbeddedResourceServer();
+    if (!embeddedServer) {
+        return 1;
+    }
+
+    GSList* serverUris = soup_server_get_uris(embeddedServer);
+    if (!serverUris || !serverUris->data) {
+        std::cerr << "Embedded frontend server did not provide a local URL."
+                  << std::endl;
+        if (serverUris) {
+            for (GSList* item = serverUris; item; item = item->next) {
+                g_uri_unref(static_cast<GUri*>(item->data));
+            }
+            g_slist_free(serverUris);
+        }
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+        return 1;
+    }
+
+    GUri* serverUri = static_cast<GUri*>(serverUris->data);
+    const int serverPort = g_uri_get_port(serverUri);
+    for (GSList* item = serverUris; item; item = item->next) {
+        g_uri_unref(static_cast<GUri*>(item->data));
+    }
+    g_slist_free(serverUris);
+
+    if (serverPort <= 0) {
+        std::cerr << "Embedded frontend server returned an invalid port."
+                  << std::endl;
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+        return 1;
+    }
+
+    w.navigate(
+        "http://127.0.0.1:" + std::to_string(serverPort) + "/"
+    );
+#endif
+
+    w.run();
+
+    if (embeddedServer) {
+        soup_server_disconnect(embeddedServer);
+        g_object_unref(embeddedServer);
+    }`
+        );
+    }
 
     // Replace template placeholder if present.
     if (source.includes("$title")) {
@@ -282,11 +1168,37 @@ async function embedFrontend(projectDir: string, isDev = false) {
     logSuccess("Frontend embedded into C++ resources.");
 }
 
+async function findSystemWebviewIncludeRoot(): Promise<string> {
+    const configuredRoot = process.env.WEBVIEW_INCLUDE_DIR;
+    const candidates = configuredRoot
+        ? [path.resolve(configuredRoot)]
+        : ["/usr/local/include", "/usr/include"];
+
+    for (const includeRoot of candidates) {
+        try {
+            await fs.access(
+                path.join(includeRoot, "webview", "webview.h")
+            );
+            return includeRoot;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                throw error;
+            }
+        }
+    }
+
+    const searched = candidates.join(", ");
+    throw new Error(
+        `System WebView C++ headers not found (searched: ${searched}). Install webview/webview.h under an include root or set WEBVIEW_INCLUDE_DIR to that root.`
+    );
+}
+
 /* --------------------------- Native Compilation --------------------------- */
 
 async function compileLinux(
     projectDir: string,
-    outputDir: string
+    outputDir: string,
+    isDev: boolean
 ): Promise<string> {
 
     const config = await getLinuxConfig();
@@ -316,24 +1228,15 @@ async function compileLinux(
         projectDir
     );
 
-    const webviewIncludeDir = path.join(
-        projectDir,
-        "webview",
-        "core",
-        "include"
-    );
-
-    await fs.access(
-        path.join(webviewIncludeDir, "webview.h")
-    );
+    const webviewIncludeRoot = await findSystemWebviewIncludeRoot();
 
     await fs.mkdir(outputDir, {
         recursive: true
     });
 
-    const binaryName = (
-        config.binaryName || "VaderJSApp"
-    ).replace(/[^a-zA-Z0-9_-]/g, "-");
+    const binaryName = linuxPackageIdentifier(
+        config.binaryName || "app"
+    );
 
     const outputBinary = path.join(
         outputDir,
@@ -349,9 +1252,9 @@ const args = [
         ? "-g"
         : "-O2",
 
-    `-I${webviewIncludeDir}`,
+    `-I${webviewIncludeRoot}`,
 
-    `-DVADER_DEV=${config.buildProfile === "Debug" ? 1 : 0}`,
+    `-DVADER_DEV=${isDev ? 1 : 0}`,
 
     `-DVADER_DEV_URL=${JSON.stringify(devUrl)}`,
 
@@ -408,10 +1311,23 @@ async function publishLinux(outputBinary: string) {
         releaseBinary
     );
 
-    await fs.chmod(
-        releaseBinary,
-        0o755
-    );
+    try {
+        await fs.chmod(releaseBinary, 0o755);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        const isWslWindowsMount =
+            process.platform === "linux" &&
+            Boolean(process.env.WSL_DISTRO_NAME) &&
+            /^\/mnt\/[a-z](?:\/|$)/i.test(path.resolve(releaseBinary));
+
+        if (code !== "EPERM" || !isWslWindowsMount) {
+            throw error;
+        }
+
+        logInfo(
+            "Could not set executable permissions on the WSL Windows mount; installer packages set the executable mode during installation."
+        );
+    }
 
     logSuccess(
         `Release executable published: ${releaseBinary}`
@@ -449,10 +1365,7 @@ function packageDetails(
         linuxConfig.binaryName ||
         "VaderJSApp"
     ).trim() || "VaderJSApp";
-    const name = displayName
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-+|-+$/g, "") || "vaderjs-app";
+    const name = linuxPackageIdentifier(displayName);
     const rawVersion = config.app?.version?.name || "1.0.0";
 
     if (!/^[0-9][A-Za-z0-9.+~-]*$/.test(rawVersion)) {
@@ -555,7 +1468,7 @@ async function createDebPackage(
         "Priority: optional",
         `Architecture: ${details.debArch}`,
         `Maintainer: ${details.maintainer}`,
-        `Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0`,
+        `Depends: libc6, libstdc++6, libgcc-s1, libgtk-3-0, libwebkit2gtk-4.1-0, libsoup-3.0-0, libjson-glib-1.0-0, libsecret-1-0`,
         `Description: ${details.description}`,
         ""
     ].join("\n");
@@ -617,6 +1530,8 @@ async function createRpmPackage(
         "Requires: gtk3",
         "Requires: webkit2gtk4.1",
         "Requires: libsoup3",
+        "Requires: json-glib",
+        "Requires: libsecret",
         `Source0: ${details.binaryName}`,
         `Source1: ${desktopFileName}`,
         "",
@@ -777,27 +1692,42 @@ async function findLinuxProjectDir(root: string): Promise<string> {
 
         await fs.access(path.join(DIST_DIR, "index.html"));
 
-        stagingDir = await fs.mkdtemp(
-            path.join(os.tmpdir(), "vaderjs-linux-")
-        );
-
-        const stagingOutputDir = path.join(stagingDir, "output");
-
         logStep("Patching native source...");
         await patchNativeSource(projectDir);
  
+        let outputDir: string;
+        if (isDev) {
+            const projectKey = createHash("sha256")
+                .update(path.resolve(PROJECT_ROOT))
+                .digest("hex")
+                .slice(0, 12);
+            outputDir = path.join(
+                os.tmpdir(),
+                "vaderjs-linux-dev",
+                projectKey
+            );
+        } else {
+            stagingDir = await fs.mkdtemp(
+                path.join(os.tmpdir(), "vaderjs-linux-")
+            );
+            outputDir = path.join(stagingDir, "output");
+        }
 
         const outputBinary = await compileLinux(
             projectDir,
-            stagingOutputDir
+            outputDir,
+            isDev
         );
+
+        if (isDev) {
+            logSuccess(`Linux development executable built: ${outputBinary}`);
+            return outputBinary;
+        }
 
         const releaseBinary = await publishLinux(outputBinary);
 
-        if (!isDev) {
-            logStep("Creating Linux installer packages...");
-            await packageLinux(releaseBinary);
-        }
+        logStep("Creating Linux installer packages...");
+        await packageLinux(releaseBinary);
 
         logSuccess("Linux native build completed.");
 
