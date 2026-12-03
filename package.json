@@ -1,6 +1,6 @@
 {
     "name": "vaderjs-native",
-    "version": "1.0.43",
+    "version": "1.0.44",
     "binaryVersion": "1.0.27",
     "description": "Build Native Applications using Vaderjs framework.",
     "bin": {
@@ -13,6 +13,8 @@
     "license": "MIT",
     "dependencies": {
         "vaderjs-types": "latest",
-        "extract-zip": "latest"
+        "extract-zip": "latest",
+        "esbuild": "latest",
+        "fs-extra": "latest"
     }
 }

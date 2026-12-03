@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 
 import { build, serve } from "bun";
+import { context as createBuildContext, type BuildOptions } from "esbuild";
 import fs from "fs/promises";
 import fsSync from "fs";
 import path from "path";
@@ -28,6 +29,7 @@ const buildCache = new Map<string, { mtime: number; hash: string }>();
 const configCache = new Map<string, { config: Config; mtime: number }>();
 let config: Config = {};
 let htmlInjections: string[] = [];
+let mpaBuildContext: Awaited<ReturnType<typeof createBuildContext>> | null = null;
 
 // --- SIMPLIFIED WATCHER ---
 class FileWatcher {
@@ -632,7 +634,7 @@ const devClientScript = `
 </script>
 `;
 
-async function buildSPAHtml(): Promise<void> {
+async function buildSPAHtml(isDev = false): Promise<void> {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -778,9 +780,38 @@ async function buildMPA(isDev: boolean): Promise<void> {
   }
   
   // For MPA, just bundle everything together
-  await buildSPAHtml();
-  
-  // Build single bundle with all routes
+  await buildSPAHtml(isDev);
+
+  if (isDev) {
+    const options: BuildOptions = {
+      absWorkingDir: PROJECT_ROOT,
+      entryPoints: [appFile],
+      outfile: path.join(DIST_DIR, "index.js"),
+      bundle: true,
+      platform: "browser",
+      minify: false,
+      sourcemap: "inline",
+      jsxFactory: "Vader.createElement",
+      jsxFragment: "Fragment",
+      assetNames: "assets/[name]-[hash]",
+      publicPath: "/",
+      loader: {
+        ".png": "file",
+        ".svg": "file",
+        ".txt": "text",
+        ".json": "json",
+      },
+      plugins: [publicAssetPlugin()],
+    };
+
+    if (!mpaBuildContext) {
+      mpaBuildContext = await createBuildContext(options);
+    }
+    await mpaBuildContext.rebuild();
+    return;
+  }
+
+  // Build single bundle with all routes for production.
   await build({
     entrypoints: [appFile],
     outdir: DIST_DIR,
@@ -813,6 +844,8 @@ async function buildAppEntrypoints(isDev = false): Promise<void> {
 // --- MAIN BUILD FUNCTION ---
 export async function buildAll(isDev = false): Promise<void> {
   config = await loadConfig();
+  process.env.VADER_DEV_MODE = isDev ? "true" : "false";
+  htmlInjections = [];
   logger.info(`Starting VaderJS ${isDev ? 'development' : 'production'} build...`);
   const totalTime = performance.now();
   
@@ -833,8 +866,12 @@ export async function buildAll(isDev = false): Promise<void> {
   
   // Run build steps in optimal order with parallelization where possible
   const buildSteps = [
-    { name: "Building VaderJS Core", fn: buildVaderCore },
-    { name: "Building App Source (/src)", fn: buildSrc },
+    ...(config.build_type === "spa"
+      ? [
+          { name: "Building VaderJS Core", fn: buildVaderCore },
+          { name: "Building App Source (/src)", fn: buildSrc },
+        ]
+      : []),
     { name: "Copying Public Assets", fn: copyPublicAssets },
     { name: "Building App Entrypoints", fn: () => buildAppEntrypoints(isDev) },
   ];
@@ -855,6 +892,17 @@ export async function buildAll(isDev = false): Promise<void> {
   
   const duration = (performance.now() - totalTime).toFixed(2);
   logger.success(`Build completed in ${duration}ms. Output in ${DIST_DIR}`);
+}
+
+export async function disposeDevBuildContext(): Promise<void> {
+  if (!mpaBuildContext) return;
+  const context = mpaBuildContext;
+  mpaBuildContext = null;
+  await context.dispose();
+}
+
+export async function stopDevPlugins(): Promise<void> {
+  await runPluginHook("onWatchStop");
 }
 
 // --- SCRIPT ENTRYPOINT ---
