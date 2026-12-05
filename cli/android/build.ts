@@ -9,6 +9,8 @@ import { logger } from "../logger.js";
 import { loadConfig } from "../../main.js";
 import { Config } from "../../config/index.js";
 import { fetchBinary } from "../binaries/fetch.js";
+import { createHash } from "crypto";
+import { getVaderCacheDir } from "../cache.js";
 
 const PROJECT_ROOT = process.cwd();
 const DIST_DIR = path.join(PROJECT_ROOT, "dist");
@@ -347,6 +349,36 @@ export async function addDeepLinks(projectDir: string) {
   }
 }
 
+
+async function hashDirectory(directory: string): Promise<string> {
+  const hash = createHash("sha256");
+  const ignored = new Set([".gradle", "build"]);
+  const visit = async (current: string): Promise<void> => {
+    const entries = (await fs.readdir(current, { withFileTypes: true }))
+      .filter(entry => !ignored.has(entry.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const absolute = path.join(current, entry.name);
+      const relative = path.relative(directory, absolute).split(path.sep).join("/");
+      if (entry.isDirectory()) {
+        hash.update(`D:${relative}\0`);
+        await visit(absolute);
+      } else if (entry.isFile() && entry.name !== "local.properties") {
+        hash.update(`F:${relative}\0`);
+        hash.update(await fs.readFile(absolute));
+        hash.update("\0");
+      }
+    }
+  };
+  await visit(directory);
+  return hash.digest("hex");
+}
+
+async function hashAssets(directory: string): Promise<string> {
+  if (!existsSync(directory)) return "no-dist";
+  return hashDirectory(directory);
+}
+
 /* ---------------- Main Build Function ---------------- */
 export async function buildAndroid(isDev = false) {
   const config: Config = await loadConfig(process.cwd());
@@ -387,50 +419,76 @@ export async function buildAndroid(isDev = false) {
   await copyAssets(ANDROID_PROJECT_DIR, APP_ID);
   await addDeepLinks(ANDROID_PROJECT_DIR);
 
-  // 6. Run Gradle from the project root.
-  const gradleWrapperPath = path.join(
-    ANDROID_PROJECT_DIR,
-    process.platform === "win32" ? "gradlew.bat" : "gradlew"
-  );
-  const hasWrapper = existsSync(gradleWrapperPath);
-  const gradleCmd = hasWrapper
-    ? process.platform === "win32" ? ".\\gradlew.bat" : gradleWrapperPath
-    : "gradle";
-  
-  if (!hasWrapper) {
-    logger.warn(`⚠️ Gradle wrapper not found at ${gradleWrapperPath}; using system Gradle`);
-  } else {
-    logger.info(`✅ Found Gradle wrapper at: ${gradleWrapperPath}`);
-    if (process.platform !== "win32") await fs.chmod(gradleWrapperPath, 0o755);
-  }
 
-  logger.info("⚙️ Running Gradle assembleDebug...");
-  const gradleArgs = ["assembleDebug", "--build-cache", "--configuration-cache"];
-  const proc = process.platform === "win32"
-    ? Bun.spawn(
-        [
-          process.env.ComSpec || "cmd.exe",
-          "/d",
-          "/c",
-          `${gradleCmd} ${gradleArgs.join(" ")}`
-        ],
-        {
+  // Reuse a completed APK across checkouts and projects on this machine when
+  // every input that can affect the APK is identical.
+  const nativeFingerprint = await hashDirectory(ANDROID_PROJECT_DIR);
+  const assetsFingerprint = await hashAssets(DIST_DIR);
+  const fingerprint = createHash("sha256").update(JSON.stringify({
+    binaryVersion: expectedVersion,
+    appId: APP_ID,
+    dev: isDev,
+    config,
+    nativeFingerprint,
+    assetsFingerprint
+  })).digest("hex");
+  const artifactCacheDir = path.join(getVaderCacheDir(), "android", "apks");
+  const cachedApk = path.join(artifactCacheDir, `${fingerprint}.apk`);
+  const APK_SRC = path.join(ANDROID_PROJECT_DIR, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+
+  if (existsSync(cachedApk)) {
+    logger.success("⚡ Android APK cache hit — skipping Gradle");
+    await fs.mkdir(path.dirname(APK_SRC), { recursive: true });
+    await fs.copyFile(cachedApk, APK_SRC);
+  } else {
+    // 6. Run Gradle from the project root.
+    const gradleWrapperPath = path.join(
+      ANDROID_PROJECT_DIR,
+      process.platform === "win32" ? "gradlew.bat" : "gradlew"
+    );
+    const hasWrapper = existsSync(gradleWrapperPath);
+    const gradleCmd = hasWrapper
+      ? process.platform === "win32" ? ".\\gradlew.bat" : gradleWrapperPath
+      : "gradle";
+
+    if (!hasWrapper) {
+      logger.warn(`⚠️ Gradle wrapper not found at ${gradleWrapperPath}; using system Gradle`);
+    } else {
+      logger.info(`✅ Found Gradle wrapper at: ${gradleWrapperPath}`);
+      if (process.platform !== "win32") await fs.chmod(gradleWrapperPath, 0o755);
+    }
+
+    logger.info("⚙️ Running Gradle assembleDebug...");
+    const gradleArgs = ["assembleDebug", "--build-cache", "--configuration-cache", "--parallel"];
+    const proc = process.platform === "win32"
+      ? Bun.spawn(
+          [
+            process.env.ComSpec || "cmd.exe",
+            "/d",
+            "/c",
+            `${gradleCmd} ${gradleArgs.join(" ")}`
+          ],
+          {
+            cwd: ANDROID_PROJECT_DIR,
+            stdout: "inherit",
+            stderr: "inherit",
+            stdin: "inherit"
+          }
+        )
+      : Bun.spawn([gradleCmd, ...gradleArgs], {
           cwd: ANDROID_PROJECT_DIR,
           stdout: "inherit",
           stderr: "inherit",
           stdin: "inherit"
-        }
-      )
-    : Bun.spawn([gradleCmd, ...gradleArgs], {
-        cwd: ANDROID_PROJECT_DIR,
-        stdout: "inherit",
-        stderr: "inherit",
-        stdin: "inherit"
-      });
+        });
 
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) throw new Error(`Gradle failed with exit code ${exitCode}`);
-  logger.success("✅ Gradle build completed successfully");
+    const exitCode = await proc.exited;
+    if (exitCode !== 0) throw new Error(`Gradle failed with exit code ${exitCode}`);
+    if (!existsSync(APK_SRC)) throw new Error(`APK not found after build. Checked: ${APK_SRC}`);
+    await fs.mkdir(artifactCacheDir, { recursive: true });
+    await fs.copyFile(APK_SRC, cachedApk);
+    logger.success("✅ Android APK stored in the shared build cache");
+  }
 
   // 7. Copy APK to top-level build folder
   const APK_SRC = path.join(ANDROID_PROJECT_DIR, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
