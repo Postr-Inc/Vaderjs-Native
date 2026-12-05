@@ -4,7 +4,6 @@ import fsSync, { existsSync } from "fs";
 import pkg from "../../package.json" assert { type: "json" };
 import fs from "fs/promises";
 import os from "os";
-import { spawn, execSync } from "child_process";
 import { ensureAndroidInstalled, findAndroidSdk } from "./sdk.js";
 import { logger } from "../logger.js";
 import { loadConfig } from "../../main.js";
@@ -17,40 +16,45 @@ const DIST_DIR = path.join(PROJECT_ROOT, "dist");
 /* ---------------- Helpers ---------------- */
 function getLocalIP(): string {
   const interfaces = os.networkInterfaces();
+  const candidates: string[] = [];
   for (const list of Object.values(interfaces)) {
     for (const iface of list || []) {
-      if (iface.family === "IPv4" && !iface.internal) return iface.address;
+      if (iface.family === "IPv4" && !iface.internal && !iface.address.startsWith("169.254.")) {
+        candidates.push(iface.address);
+      }
     }
   }
-  return "127.0.0.1";
+  const privateAddress = candidates.find(address =>
+    /^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\./.test(address)
+  );
+  return privateAddress || candidates[0] || "127.0.0.1";
 }
 
-function patchPermissions(buildDir: string) { 
-  const manifestPath = path.join(buildDir, "app", "src", "main", "AndroidManifest.xml");
-  if (!existsSync(manifestPath)) return;
+function patchPermissions(projectDir: string) {
+  const manifestPath = path.join(projectDir, "app", "src", "main", "AndroidManifest.xml");
+  if (!existsSync(manifestPath)) throw new Error(`Android manifest not found: ${manifestPath}`);
 
   let content = fsSync.readFileSync(manifestPath, "utf8");
-
-  content = content.replace(/<uses-permission android:name="[^"]*" \/>/g, "");
+  const originalContent = content;
+  content = content.replace(/^[ \t]*<uses-permission android:name="[^"]*" \/>[ \t]*\r?\n/gm, "");
 
   const basePerms = [
     '    <uses-permission android:name="android.permission.INTERNET" />',
     '    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />'
   ];
-  
   const applicationIndex = content.indexOf("<application");
   if (applicationIndex !== -1) {
-    const beforeApplication = content.substring(0, applicationIndex);
+    const beforeApplication = content.substring(0, applicationIndex).replace(/[ \t\r\n]+$/, "");
     const afterApplication = content.substring(applicationIndex);
-    content = beforeApplication + basePerms.join("\n") + "\n" + afterApplication;
+    content = beforeApplication + "\n" + basePerms.join("\n") + "\n" + afterApplication;
   }
 
-  fsSync.writeFileSync(manifestPath, content, "utf8");
+  if (content !== originalContent) fsSync.writeFileSync(manifestPath, content, "utf8");
   logger.success("✅ Android permissions patched");
 }
 
-async function ensureLocalProperties(buildDir: string, sdkPath?: string) {
-  const localPropsPath = path.join(buildDir, "local.properties");
+async function ensureLocalProperties(projectDir: string, sdkPath?: string) {
+  const localPropsPath = path.join(projectDir, "local.properties");
 
   if (!sdkPath) {
     const sdkInfo = findAndroidSdk(); 
@@ -58,31 +62,104 @@ async function ensureLocalProperties(buildDir: string, sdkPath?: string) {
     if (!sdkPath) throw new Error("Android SDK not found");
   }
 
-  await fs.writeFile(
-    localPropsPath,
-    `sdk.dir=${sdkPath.replace(/\\/g, "\\\\")}\n`
-  ); 
+  const contents = `sdk.dir=${sdkPath.replace(/\\/g, "\\\\")}\n`;
+  if (!existsSync(localPropsPath) || await fs.readFile(localPropsPath, "utf8") !== contents) {
+    await fs.writeFile(localPropsPath, contents);
+  }
 
   logger.success(`✅ Created local.properties → ${sdkPath}`);
 }
 
 async function copyDir(src: string, dest: string) {
   const entries = await fs.readdir(src, { withFileTypes: true });
+  const sourceNames = new Set(entries.map(entry => entry.name));
   await fs.mkdir(dest, { recursive: true });
-  await Promise.all(entries.map(async (entry) => {
+
+  for (const entry of entries) {
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
+      if (existsSync(destPath) && !(await fs.stat(destPath)).isDirectory()) {
+        await removeDir(destPath);
+      }
       await copyDir(srcPath, destPath);
     } else {
-      if (entry.name.endsWith('.kt')) {
-        const content = await fs.readFile(srcPath, "utf8");
-        await fs.writeFile(destPath, content, "utf8");
-      } else {
-        await fs.copyFile(srcPath, destPath);
+      let unchanged = false;
+      if (existsSync(destPath)) {
+        const destinationStat = await fs.stat(destPath);
+        if (destinationStat.isFile()) {
+          const [sourceContent, destinationContent] = await Promise.all([
+            fs.readFile(srcPath),
+            fs.readFile(destPath)
+          ]);
+          unchanged = sourceContent.equals(destinationContent);
+        } else {
+          await removeDir(destPath);
+        }
+      }
+      if (!unchanged) await fs.copyFile(srcPath, destPath);
+    }
+
+  }
+
+  for (const entry of await fs.readdir(dest, { withFileTypes: true })) {
+    if (!sourceNames.has(entry.name)) await removeDir(path.join(dest, entry.name));
+  }
+}
+
+function findAndroidProjectDir(buildDir: string): string {
+  const candidates = [buildDir, path.join(buildDir, "android")];
+  for (const candidate of candidates) {
+    if (
+      existsSync(path.join(candidate, "app", "build.gradle.kts")) &&
+      existsSync(path.join(candidate, "app", "src", "main", "AndroidManifest.xml"))
+    ) return candidate;
+  }
+  throw new Error(`Android Gradle project not found under ${buildDir}`);
+}
+
+async function findFiles(directory: string, predicate: (name: string) => boolean): Promise<string[]> {
+  const matches: string[] = [];
+  const visit = async (currentDir: string): Promise<void> => {
+    const entries = await fs.readdir(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const entryPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        await visit(entryPath);
+      } else if (entry.isFile() && predicate(entry.name)) {
+        matches.push(entryPath);
       }
     }
-  }));
+  };
+  await visit(directory);
+  return matches;
+}
+
+async function patchKotlinPackages(
+  projectDir: string,
+  appId: string
+): Promise<{ usesCompose: boolean; usesLifecycle: boolean }> {
+  const javaDir = path.join(projectDir, "app", "src", "main", "java");
+  if (!existsSync(javaDir)) throw new Error(`Android source directory not found: ${javaDir}`);
+
+  const kotlinFiles = await findFiles(javaDir, name => name.endsWith(".kt"));
+  if (!kotlinFiles.length) throw new Error(`No Kotlin sources found under ${javaDir}`);
+
+  let usesCompose = false;
+  let usesLifecycle = false;
+  for (const filePath of kotlinFiles) {
+    const originalContent = await fs.readFile(filePath, "utf8");
+    if (/androidx\.(?:compose|tv)\.|@Composable/.test(originalContent)) usesCompose = true;
+    if (/androidx\.lifecycle\./.test(originalContent)) usesLifecycle = true;
+    let content = originalContent;
+    if (/^package\s+[^\r\n]+/m.test(content)) {
+      content = content.replace(/^package\s+[^\r\n]+/m, `package ${appId}`);
+    } else {
+      content = `package ${appId}\n\n${content}`;
+    }
+    if (content !== originalContent) await fs.writeFile(filePath, content, "utf8");
+  }
+  return { usesCompose, usesLifecycle };
 }
 
 async function removeDir(dir: string) {
@@ -107,35 +184,40 @@ async function removeDir(dir: string) {
 }
 
 /* ---------------- Main Patches ---------------- */
-async function patchMainActivity(buildDir: string, APP_ID: string, isDev: boolean, config: Config) {
-  const javaDir = path.join(buildDir, "app", "src", "main", "java");
-  const packageDir = path.join(javaDir, ...APP_ID.split("."));
-  const mainActivityPath = path.join(packageDir, "MainActivity.kt");
+async function patchMainActivity(projectDir: string, appId: string, isDev: boolean, config: Config) {
+  const javaDir = path.join(projectDir, "app", "src", "main", "java");
+  const mainActivities = await findFiles(javaDir, name => name === "MainActivity.kt");
+  if (mainActivities.length !== 1) {
+    throw new Error(`Expected one MainActivity.kt under ${javaDir}, found ${mainActivities.length}`);
+  }
 
-  if (!existsSync(mainActivityPath)) throw new Error(`MainActivity.kt not found in ${packageDir}`);
+  const originalContent = await fs.readFile(mainActivities[0], "utf8");
+  let content = originalContent;
 
-  let content = await fs.readFile(mainActivityPath, "utf8");
-
-  content = content.replace(/package \{\{APP_PACKAGE\}\}/g, `package ${APP_ID}`);
+  content = content.replace(/^package\s+[^\r\n]+/m, `package ${appId}`);
 
   const baseUrl = isDev
-    ? `"http://${getLocalIP()}:${config.port || 3000}/"`
-    : `"file:///android_asset/${APP_ID}/index.html"`;
+    ? `"http://${getLocalIP()}:${config.server?.port || 3000}/"`
+    : `"file:///android_asset/${appId}/index.html"`;
 
   content = content.replace(/private\s+val\s+baseUrl\s*=\s*"[^"]*"/, `private val baseUrl = ${baseUrl}`);
   content = content.replace(/\{\{BASE_URL\}\}/g, baseUrl);
   content = content.replace(/\{\{DIAGNOSTICS_ENABLED\}\}/g, String(isDev));
-  await fs.writeFile(mainActivityPath, content, "utf8");
+  if (content !== originalContent) await fs.writeFile(mainActivities[0], content, "utf8");
   logger.success(`✅ MainActivity patched → ${baseUrl} (${isDev ? "DEV" : "PROD"} mode)`);
 }
 
-async function copyAssets(buildDir: string, APP_ID: string) {
-  const assetsDir = path.join(buildDir, "app", "src", "main", "assets", APP_ID);
-  await removeDir(assetsDir);
+async function copyAssets(projectDir: string, APP_ID: string) {
+  const assetsDir = path.join(projectDir, "app", "src", "main", "assets", APP_ID);
   
   if (!existsSync(DIST_DIR)) {
+    await removeDir(assetsDir);
     await fs.mkdir(assetsDir, { recursive: true });
-    await fs.writeFile(path.join(assetsDir, "index.html"), "<h1>No build output found</h1>");
+    const placeholderPath = path.join(assetsDir, "index.html");
+    const placeholder = "<h1>No build output found</h1>";
+    if (!existsSync(placeholderPath) || await fs.readFile(placeholderPath, "utf8") !== placeholder) {
+      await fs.writeFile(placeholderPath, placeholder);
+    }
     logger.warn("⚠️ Dist folder empty, created placeholder index.html");
     return;
   }
@@ -144,41 +226,64 @@ async function copyAssets(buildDir: string, APP_ID: string) {
   logger.success(`✅ Assets copied → ${assetsDir}`);
 }
 
-async function renamePackage(buildDir: string, oldPackage: string, newPackage: string) {
-  const javaDir = path.join(buildDir, "app", "src", "main", "java");
-  const oldDir = path.join(javaDir, ...oldPackage.split("."));
-  const newDir = path.join(javaDir, ...newPackage.split("."));
+function patchGradleFiles(
+  projectDir: string,
+  APP_ID: string,
+  sourceFeatures: { usesCompose: boolean; usesLifecycle: boolean }
+) {
+  const buildGradlePath = path.join(projectDir, "app", "build.gradle.kts");
+  if (!existsSync(buildGradlePath)) throw new Error(`Android app Gradle file not found: ${buildGradlePath}`);
   
-  if (!existsSync(oldDir)) {
-    logger.warn(`⚠️ Source directory not found: ${oldDir}`);
-    return;
-  }
-  
-  await fs.mkdir(path.dirname(newDir), { recursive: true });
-  
-  if (existsSync(newDir)) {
-    await removeDir(newDir);
-  }
-  
-  await copyDir(oldDir, newDir);
-  logger.success(`✅ Renamed package: ${oldPackage} → ${newPackage}`);
-}
+  const patchComposeDependencies = (content: string): string => {
+    let updated = content.replace(/\{\{APP_PACKAGE\}\}/g, APP_ID);
+    if (!sourceFeatures.usesCompose) {
+      const newline = updated.includes("\r\n") ? "\r\n" : "\n";
+      updated = updated
+        .split(/\r?\n/)
+        .filter(line =>
+          !line.includes("libs.plugins.kotlin.compose") &&
+          !line.includes("libs.androidx.compose") &&
+          !line.includes("libs.androidx.tv") &&
+          (sourceFeatures.usesLifecycle || !line.includes("libs.androidx.lifecycle.runtime.ktx")) &&
+          !line.includes("libs.androidx.activity.compose")
+        )
+        .join(newline)
+        .replace(
+          /^[ \t]*buildFeatures\s*\{\r?\n[ \t]*compose\s*=\s*true\r?\n[ \t]*\}\r?\n?/gm,
+          ""
+        );
+      if (!updated.includes("androidx.activity:activity-ktx")) {
+        updated = updated.replace(
+          /implementation\(libs\.androidx\.appcompat\)/,
+          '$&\n    implementation("androidx.activity:activity-ktx:1.8.0")'
+        );
+      }
+    }
+    return updated;
+  };
 
-async function patchGradleFiles(buildDir: string, APP_ID: string) {
-  const buildGradlePath = path.join(buildDir, "app", "build.gradle.kts");
-  if (!existsSync(buildGradlePath)) return;
-  
-  let content = fsSync.readFileSync(buildGradlePath, "utf8");
-  content = content.replace(/\{\{APP_PACKAGE\}\}/g, APP_ID);
-  fsSync.writeFileSync(buildGradlePath, content, "utf8");
+  const appContent = fsSync.readFileSync(buildGradlePath, "utf8");
+  const patchedAppContent = patchComposeDependencies(appContent);
+  if (patchedAppContent !== appContent) fsSync.writeFileSync(buildGradlePath, patchedAppContent, "utf8");
+
+  const rootBuildGradlePath = path.join(projectDir, "build.gradle.kts");
+  if (existsSync(rootBuildGradlePath)) {
+    const rootContent = fsSync.readFileSync(rootBuildGradlePath, "utf8");
+    const patchedRootContent = patchComposeDependencies(rootContent);
+    if (patchedRootContent !== rootContent) {
+      fsSync.writeFileSync(rootBuildGradlePath, patchedRootContent, "utf8");
+    }
+  }
+
   logger.success("✅ Gradle files patched with package name");
 }
 
-function patchAppMeta(buildDir: string, config: Config) {
-  const manifestPath = path.join(buildDir, "app", "src", "main", "AndroidManifest.xml");
-  if (!existsSync(manifestPath)) return;
+function patchAppMeta(projectDir: string, config: Config) {
+  const manifestPath = path.join(projectDir, "app", "src", "main", "AndroidManifest.xml");
+  if (!existsSync(manifestPath)) throw new Error(`Android manifest not found: ${manifestPath}`);
 
-  let content = fsSync.readFileSync(manifestPath, "utf8");
+  const originalContent = fsSync.readFileSync(manifestPath, "utf8");
+  let content = originalContent;
   
   if (config.app?.name) {
     content = content.replace(/android:label="[^"]*"/, `android:label="${config.app.name}"`);
@@ -189,37 +294,57 @@ function patchAppMeta(buildDir: string, config: Config) {
     content = content.replace(/android:versionName="[^"]*"/, `android:versionName="${config.app.version.name}"`);
   }
 
-  fsSync.writeFileSync(manifestPath, content, "utf8");
+  if (content !== originalContent) fsSync.writeFileSync(manifestPath, content, "utf8");
   logger.success("✅ App metadata patched");
 }
 
-export async function addDeepLinks(buildDir: string) {
+export async function addDeepLinks(projectDir: string) {
   const config: Config = await loadConfig(PROJECT_ROOT);
-  
-  if (!config.platforms?.android?.deepLinks || config.platforms.android.deepLinks.length === 0) {
-    return;
-  }
-  
-  const manifestPath = path.join(buildDir, 'app', 'src', 'main', 'AndroidManifest.xml');
+
+  const manifestPath = path.join(projectDir, 'app', 'src', 'main', 'AndroidManifest.xml');
+  if (!existsSync(manifestPath)) throw new Error(`Android manifest not found: ${manifestPath}`);
   let manifest = fsSync.readFileSync(manifestPath, 'utf8');
 
-  const deepLinks = config.platforms.android.deepLinks;
-  const intentFilters = deepLinks.map(scheme => `
-        <intent-filter android:autoVerify="true">
-            <action android:name="android.intent.action.VIEW" />
-            <category android:name="android.intent.category.DEFAULT" />
-            <category android:name="android.intent.category.BROWSABLE" />
-            <data android:scheme="${scheme}" />
-        </intent-filter>
-  `).join('\n');
+  const originalManifest = manifest;
+  const startMarker = "        <!-- VADERJS_DEEP_LINKS_START -->";
+  const endMarker = "        <!-- VADERJS_DEEP_LINKS_END -->";
+  const deepLinks = config.platforms?.android?.deepLinks || [];
+  const markerStart = manifest.indexOf(startMarker);
+  const markerEnd = manifest.indexOf(endMarker);
+  if ((markerStart >= 0) !== (markerEnd >= 0) || markerEnd < markerStart) {
+    throw new Error(`Malformed generated deep-link markers in ${manifestPath}`);
+  }
 
-  manifest = manifest.replace(
-    /<activity[^>]*MainActivity[^>]*>/,
-    `$&\n${intentFilters}`
-  );
+  if (deepLinks.length > 0) {
+    const intentFilters = deepLinks.map(scheme =>
+      [
+        '        <intent-filter android:autoVerify="true">',
+        '            <action android:name="android.intent.action.VIEW" />',
+        '            <category android:name="android.intent.category.DEFAULT" />',
+        '            <category android:name="android.intent.category.BROWSABLE" />',
+        `            <data android:scheme="${scheme}" />`,
+        '        </intent-filter>'
+      ].join("\n")
+    ).join("\n");
+    const block = `${startMarker}\n${intentFilters}\n${endMarker}`;
+    if (markerStart >= 0) {
+      manifest = manifest.slice(0, markerStart) +
+        block +
+        manifest.slice(markerEnd + endMarker.length);
+    } else {
+      const activityTag = /<activity[^>]*MainActivity[^>]*>/;
+      if (!activityTag.test(manifest)) throw new Error(`MainActivity declaration not found in ${manifestPath}`);
+      manifest = manifest.replace(activityTag, `$&\n${block}`);
+    }
+  } else if (markerStart >= 0) {
+    manifest = manifest.slice(0, markerStart) +
+      manifest.slice(markerEnd + endMarker.length);
+  }
 
-  fsSync.writeFileSync(manifestPath, manifest);
-  logger.success(`✅ Added ${deepLinks.length} deep link(s)`);
+  if (manifest !== originalManifest) {
+    fsSync.writeFileSync(manifestPath, manifest);
+    if (deepLinks.length > 0) logger.success(`✅ Added ${deepLinks.length} deep link(s)`);
+  }
 }
 
 /* ---------------- Main Build Function ---------------- */
@@ -228,132 +353,87 @@ export async function buildAndroid(isDev = false) {
   const APP_ID = config.app?.id || "com.vaderjs.app";
   const BUILD_SRC = await fetchBinary("android", pkg.binaryVersion);
   const BUILD_DIR = path.join(process.cwd(), "build", "android-src", APP_ID);
+  const TEMPLATE_VERSION_FILE = path.join(BUILD_DIR, ".vaderjs-binary-version");
 
   logger.step("🚀 Android Build");
   ensureAndroidInstalled();
 
-  // 1️⃣ Clean old build folder
-  try {
+  const expectedVersion = String(pkg.binaryVersion);
+  const hasCurrentTemplate =
+    existsSync(TEMPLATE_VERSION_FILE) &&
+    fsSync.readFileSync(TEMPLATE_VERSION_FILE, "utf8") === expectedVersion &&
+    [BUILD_DIR, path.join(BUILD_DIR, "android")].some(projectDir =>
+      existsSync(path.join(projectDir, "app", "build.gradle.kts")) &&
+      existsSync(path.join(projectDir, "app", "src", "main", "AndroidManifest.xml"))
+    );
+  if (!hasCurrentTemplate) {
     await removeDir(BUILD_DIR);
-  } catch (error) {
-    logger.warn(`⚠️ Could not clean build directory, continuing...`);
+    await copyDir(BUILD_SRC, BUILD_DIR);
+    await fs.writeFile(TEMPLATE_VERSION_FILE, expectedVersion);
   }
 
-  // 2️⃣ Copy template
-  await copyDir(BUILD_SRC, BUILD_DIR);
+  const ANDROID_PROJECT_DIR = findAndroidProjectDir(BUILD_DIR);
 
-  // 3️⃣ Rename package and patch files
-  await renamePackage(BUILD_DIR, "myapp", APP_ID);
-  
-  await ensureLocalProperties(BUILD_DIR);
-  
-  // Patch AndroidBridge.kt directly
-const bridgePath = path.join(BUILD_DIR, "app", "src", "main", "java", ...APP_ID.split("."), "AndroidBridge.kt");
-if (existsSync(bridgePath)) {
-    let bridgeContent = await fs.readFile(bridgePath, "utf8");
-    
-    // Remove any existing package declaration
-    bridgeContent = bridgeContent.replace(/^package\s+[^\n]+\n/, '');
-    
-    // Add correct package declaration at the beginning
-    bridgeContent = `package ${APP_ID}\n\n${bridgeContent}`;
-    
-    await fs.writeFile(bridgePath, bridgeContent, "utf8");
-    logger.success("✅ AndroidBridge patched with package name");
-}
+  // Patch package and project files without invalidating unchanged Gradle inputs.
+  const sourceFeatures = await patchKotlinPackages(ANDROID_PROJECT_DIR, APP_ID);
+  await ensureLocalProperties(ANDROID_PROJECT_DIR);
    
-  await patchMainActivity(BUILD_DIR, APP_ID, isDev, config);
-  await patchGradleFiles(BUILD_DIR, APP_ID);
+  await patchMainActivity(ANDROID_PROJECT_DIR, APP_ID, isDev, config);
+  patchGradleFiles(ANDROID_PROJECT_DIR, APP_ID, sourceFeatures);
 
-  // 4️⃣ Remove old myapp folder
-  await removeDir(path.join(BUILD_DIR, "app", "src", "main", "java", "myapp"));
+  // Apply patches and sync assets while preserving unchanged files.
+  patchPermissions(ANDROID_PROJECT_DIR);
+  patchAppMeta(ANDROID_PROJECT_DIR, config);
+  await copyAssets(ANDROID_PROJECT_DIR, APP_ID);
+  await addDeepLinks(ANDROID_PROJECT_DIR);
 
-  // 5️⃣ Clean Gradle artifacts
-  await removeDir(path.join(BUILD_DIR, "app", "build"));
-
-  // 6️⃣ Apply patches and copy assets
-  patchPermissions(BUILD_DIR);
-  patchAppMeta(BUILD_DIR, config);
-  await copyAssets(BUILD_DIR, APP_ID);
+  // 6. Run Gradle from the project root.
+  const gradleWrapperPath = path.join(
+    ANDROID_PROJECT_DIR,
+    process.platform === "win32" ? "gradlew.bat" : "gradlew"
+  );
+  const hasWrapper = existsSync(gradleWrapperPath);
+  const gradleCmd = hasWrapper
+    ? process.platform === "win32" ? ".\\gradlew.bat" : gradleWrapperPath
+    : "gradle";
   
-  if (config.platforms?.android?.deepLinks) {
-    await addDeepLinks(BUILD_DIR);
-  }
-
-  // 7️⃣ Gradle build - FIXED: Use Bun.spawn instead of Node's spawn
-  let gradleCmd = process.platform === "win32"
-    ? path.join(BUILD_DIR, "gradlew.bat")
-    : path.join(BUILD_DIR, "gradlew");
-  
-  // Check if gradlew exists
-  if (!existsSync(gradleCmd)) {
-    logger.error(`❌ Gradle wrapper not found at: ${gradleCmd}`);
-    logger.info("⚠️ Trying to use system gradle...");
-    gradleCmd = "gradle";
+  if (!hasWrapper) {
+    logger.warn(`⚠️ Gradle wrapper not found at ${gradleWrapperPath}; using system Gradle`);
   } else {
-    logger.info(`✅ Found gradlew at: ${gradleCmd}`);
+    logger.info(`✅ Found Gradle wrapper at: ${gradleWrapperPath}`);
+    if (process.platform !== "win32") await fs.chmod(gradleWrapperPath, 0o755);
   }
 
   logger.info("⚙️ Running Gradle assembleDebug...");
-  
-  // Use Bun.spawn which handles paths better
-  try {
-    const proc = Bun.spawn([gradleCmd, "assembleDebug", "--no-daemon"], {
-      cwd: BUILD_DIR,
-      stdout: "inherit",
-      stderr: "inherit",
-      stdin: "inherit"
-    });
-
-    const exitCode = await proc.exited;
-    
-    if (exitCode !== 0) {
-      throw new Error(`❌ Gradle failed with exit code ${exitCode}`);
-    }
-    
-    logger.success("✅ Gradle build completed successfully");
-  } catch (error: any) {
-    logger.error(`❌ Failed to run Gradle: ${error.message}`);
-    
-    // Fallback: try using cmd /c for Windows
-    if (process.platform === "win32") {
-      logger.info("🔄 Trying fallback method with cmd /c...");
-      try {
-        const cmd = `cd /d "${BUILD_DIR}" && "${gradleCmd}" assembleDebug --no-daemon`;
-        logger.info(`📝 Running: ${cmd}`);
-        
-        const proc = Bun.spawn(["cmd", "/c", cmd], {
+  const gradleArgs = ["assembleDebug", "--build-cache", "--configuration-cache"];
+  const proc = process.platform === "win32"
+    ? Bun.spawn(
+        [
+          process.env.ComSpec || "cmd.exe",
+          "/d",
+          "/c",
+          `${gradleCmd} ${gradleArgs.join(" ")}`
+        ],
+        {
+          cwd: ANDROID_PROJECT_DIR,
           stdout: "inherit",
           stderr: "inherit",
           stdin: "inherit"
-        });
-
-        const exitCode = await proc.exited;
-        
-        if (exitCode !== 0) {
-          throw new Error(`❌ Fallback also failed with exit code ${exitCode}`);
         }
-        
-        logger.success("✅ Gradle build completed with fallback method");
-      } catch (fallbackError: any) {
-        throw new Error(`❌ All Gradle build attempts failed: ${fallbackError.message}`);
-      }
-    } else {
-      throw error;
-    }
-  }
+      )
+    : Bun.spawn([gradleCmd, ...gradleArgs], {
+        cwd: ANDROID_PROJECT_DIR,
+        stdout: "inherit",
+        stderr: "inherit",
+        stdin: "inherit"
+      });
 
-  // 8️⃣ Cleanup Java processes if needed
-  try {
-    if (process.platform === "win32") {
-      execSync("taskkill /F /IM java.exe /T 2>nul", { stdio: "ignore" });
-    } else {
-      execSync("pkill -f java 2>/dev/null", { stdio: "ignore" });
-    }
-  } catch {}
+  const exitCode = await proc.exited;
+  if (exitCode !== 0) throw new Error(`Gradle failed with exit code ${exitCode}`);
+  logger.success("✅ Gradle build completed successfully");
 
-  // 9️⃣ Copy APK to top-level build folder
-  const APK_SRC = path.join(BUILD_DIR, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
+  // 7. Copy APK to top-level build folder
+  const APK_SRC = path.join(ANDROID_PROJECT_DIR, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
   const APK_DEST_DIR = path.join(PROJECT_ROOT, "build");
   
   if (!existsSync(APK_DEST_DIR)) {
@@ -362,16 +442,7 @@ if (existsSync(bridgePath)) {
   
   const APK_DEST = path.join(APK_DEST_DIR, `${APP_ID}-debug.apk`);
 
-  if (!existsSync(APK_SRC)) {
-    // Try alternative APK location
-    const altApkPath = path.join(BUILD_DIR, "app", "build", "outputs", "apk", "debug", "app-debug.apk");
-    if (existsSync(altApkPath)) {
-      await fs.copyFile(altApkPath, APK_DEST);
-      logger.success(`✅ APK ready → ${APK_DEST}`);
-      return APK_DEST;
-    }
-    throw new Error(`❌ APK not found after build. Checked: ${APK_SRC}`);
-  }
+  if (!existsSync(APK_SRC)) throw new Error(`APK not found after build. Checked: ${APK_SRC}`);
   
   await fs.copyFile(APK_SRC, APK_DEST);
   logger.success(`✅ APK ready → ${APK_DEST}`);

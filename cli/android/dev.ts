@@ -20,14 +20,6 @@ export async function androidDev() {
   );
 
   // ----------------------------
-  // Start dev server
-  // ----------------------------
-  logger.info("Starting dev server...");
-  const devServerPromise = runDevServer();
-
-  await new Promise(resolve => setTimeout(resolve, 2000));
-
-  // ----------------------------
   // Build Android (dev)
   // ----------------------------
   await buildAndroid(true);
@@ -108,6 +100,13 @@ const getDevices = () =>
   logger.step("Installing APK");
   execSync(`"${adbPath}" install -r "${APK_PATH}"`, { stdio: "inherit" });
   logger.success("APK installed");
+
+  // ----------------------------
+  // Start dev server before launching the app
+  // ----------------------------
+  logger.info("Starting dev server...");
+  const devServerPromise = runDevServer({ build: false });
+  await devServerPromise;
 
   // ----------------------------
   // Launch app
