@@ -10,7 +10,7 @@ import { loadConfig } from "../../main.js";
 import { Config } from "../../config/index.js";
 import { fetchBinary } from "../binaries/fetch.js";
 import { createHash } from "crypto";
-import { getVaderCacheDir } from "../cache.js";
+import { getVaderCacheDir } from "../cache";
 
 const PROJECT_ROOT = process.cwd();
 const DIST_DIR = path.join(PROJECT_ROOT, "dist");
