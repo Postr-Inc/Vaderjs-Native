@@ -1,12 +1,12 @@
 import path from "path";
-import os from "os";
 import fs from "fs";
 import fsPromises from "fs/promises";
 import https from "https";
 import extract from "extract-zip";
 import { logger } from "../logger.js";
+import { getVaderCacheDir } from "../cache.js";
 
-const CACHE_ROOT = path.join(os.homedir(), ".vaderjs", "binaries");
+const CACHE_ROOT = path.join(getVaderCacheDir(), "binaries");
 
 async function download(url: string, dest: string) {
   return new Promise<void>((resolve, reject) => {
