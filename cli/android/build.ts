@@ -428,6 +428,7 @@ export async function buildAndroid(isDev = false) {
     binaryVersion: expectedVersion,
     appId: APP_ID,
     dev: isDev,
+    devServerAddress: isDev ? getLocalIP() : null,
     config,
     nativeFingerprint,
     assetsFingerprint
