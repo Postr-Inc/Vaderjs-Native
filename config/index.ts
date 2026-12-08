@@ -59,6 +59,7 @@ export type WebConfig = {
   title?: string;
   themeColor?: string;
   basePath?: string;
+  build_type?: "spa" | "mpa";
 };
 
 export type PlatformsConfig = {

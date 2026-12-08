@@ -15,7 +15,6 @@
         "vaderjs-types": "latest",
         "extract-zip": "latest",
         "esbuild": "latest",
-        "fs-extra": "latest",
-        "postcss": "latest"
+        "fs-extra": "latest"
     }
 }

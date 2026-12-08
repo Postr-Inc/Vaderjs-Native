@@ -1,3 +1,4 @@
+
 import fs from "fs/promises";
 import os from "os";
 import path from "path";
@@ -8,7 +9,7 @@ import { loadConfig } from "../../main";
 import { Config } from "../../config/index.js";
 import { fetchBinary } from "../binaries/fetch.js";
 import { generateResources } from "./resources";
-import { fileURLToPath } from "url";
+
 // @ts-ignore
 import pkg from "../../package.json" assert { type: "json" };
 
@@ -1710,26 +1711,8 @@ async function findSystemWebviewIncludeRoot(): Promise<string> {
         `System WebView C++ headers not found (searched: ${searched}). Install webview/webview.h under an include root or set WEBVIEW_INCLUDE_DIR to that root.`
     );
 }
-async function getWindowsHostGateway(): Promise<string> {
-    const result = await runWslCapture([
-        "--distribution",
-        "Ubuntu-24.04",
-        "--exec",
-        "bash",
-        "-lc",
-        "ip route show default"
-    ]);
 
-    const match = result.match(/\bdefault via ([\d.]+)/);
-
-    if (!match) {
-        throw new Error("Unable to detect Windows host gateway.");
-    }
-
-    return match[1];
-}
 /* --------------------------- Native Compilation --------------------------- */
-
 
 async function compileLinux(
     projectDir: string,
@@ -1739,8 +1722,15 @@ async function compileLinux(
 
     const config = await getLinuxConfig();
 
-    const sourceCpp = path.join(projectDir, "view.cpp");
-    const resourcesCpp = path.join(projectDir, "resources.cpp");
+    const sourceCpp = path.join(
+        projectDir,
+        "view.cpp"
+    );
+
+    const resourcesCpp = path.join(
+        projectDir,
+        "resources.cpp"
+    );
 
     await fs.access(sourceCpp);
     await fs.access(resourcesCpp);
@@ -1749,7 +1739,11 @@ async function compileLinux(
 
     const flags = await captureCommand(
         "pkg-config",
-        ["--cflags", "--libs", ...packages],
+        [
+            "--cflags",
+            "--libs",
+            ...packages
+        ],
         projectDir
     );
 
@@ -1768,47 +1762,33 @@ async function compileLinux(
         binaryName
     );
 
-    // Resolve the Windows host only for development builds.
-    const devHost = isDev
-        ? await getWindowsHostGateway()
-        : "";
+  const devUrl = `http://localhost:${config.port || 5000}`;
 
-    const devPort = config.port || 5000;
+const args = [
+    "-std=c++17",
 
-    const devUrl = isDev
-        ? `http://${devHost}:${devPort}`
-        : "";
+    config.buildProfile === "Debug"
+        ? "-g"
+        : "-O2",
 
-    const args = [
-        "-std=c++17",
+    `-I${webviewIncludeRoot}`,
 
-        config.buildProfile === "Debug"
-            ? "-g"
-            : "-O2",
+    `-DVADER_DEV=${isDev ? 1 : 0}`,
 
-        `-I${webviewIncludeRoot}`,
+    `-DVADER_DEV_URL=${JSON.stringify(devUrl)}`,
 
-        `-DVADER_DEV=${isDev ? 1 : 0}`,
+    sourceCpp,
+    resourcesCpp,
 
-        `-DVADER_DEV_URL=${JSON.stringify(devUrl)}`,
+    "-o",
+    outputBinary,
 
-        sourceCpp,
-        resourcesCpp,
-
-        "-o",
-        outputBinary,
-
-        ...flags.split(/\s+/).filter(Boolean)
-    ];
+    ...flags.split(/\s+/).filter(Boolean)
+];
 
     logStep("Compiling C++ application...");
 
     logInfo(`Compiler: ${config.compiler}`);
-
-    if (isDev) {
-        logInfo(`Windows host gateway: ${devHost}`);
-        logInfo(`Development server URL: ${devUrl}`);
-    }
 
     await runCommand(
         config.compiler || "g++",
@@ -1816,7 +1796,10 @@ async function compileLinux(
         projectDir
     );
 
-    await fs.chmod(outputBinary, 0o755);
+    await fs.chmod(
+        outputBinary,
+        0o755
+    );
 
     logSuccess(
         `Native executable compiled: ${outputBinary}`
@@ -1824,7 +1807,6 @@ async function compileLinux(
 
     return outputBinary;
 }
-
 
 /* --------------------------- Release Publishing --------------------------- */
 
@@ -2205,378 +2187,10 @@ async function findLinuxProjectDir(root: string): Promise<string> {
 }
 /* --------------------------- Main Build --------------------------- */
 
-const WSL_EXE = "wsl.exe";
-const WSL_RESULT_MARKER = "__VADERJS_WSL_RESULT__";
-
-interface WslBuildResult {
-    output: string;
-}
-
-async function runWslCapture(args: string[]): Promise<string> {
-    return new Promise((resolve, reject) => {
-        const child = spawn(WSL_EXE, args, {
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"]
-        });
-
-        let stdout = "";
-        let stderr = "";
-
-        child.stdout.on("data", data => {
-            stdout += data.toString();
-        });
-
-        child.stderr.on("data", data => {
-            stderr += data.toString();
-        });
-
-        child.once("error", error => {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-                reject(new Error(
-                    "Windows Subsystem for Linux was not found. Install it with: wsl --install -d Ubuntu"
-                ));
-                return;
-            }
-
-            reject(error);
-        });
-
-        child.once("close", code => {
-            if (code === 0) {
-                resolve(stdout.trim());
-                return;
-            }
-
-            reject(new Error(
-                stderr.trim() ||
-                stdout.trim() ||
-                `WSL exited with code ${code}`
-            ));
-        });
-    });
-}
-
-
-
-/**
- * WSL's --list output is UTF-16LE on Windows.
- * Convert it into a list of installed distributions.
- */
-async function getWslDistributions(): Promise<string[]> {
-    const output = await new Promise<string>((resolve, reject) => {
-        const child = spawn(WSL_EXE, ["--list", "--quiet"], {
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"]
-        });
-
-        let stdout = Buffer.alloc(0);
-        let stderr = "";
-
-        child.stdout.on("data", data => {
-            stdout = Buffer.concat([stdout, data]);
-        });
-
-        child.stderr.on("data", data => {
-            stderr += data.toString();
-        });
-
-        child.once("error", error => {
-            if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-                reject(new Error(
-                    "WSL is not installed. Install it with: wsl --install -d Ubuntu"
-                ));
-                return;
-            }
-
-            reject(error);
-        });
-
-        child.once("close", code => {
-            if (code !== 0) {
-                reject(new Error(
-                    stderr.trim() || "Unable to list WSL distributions."
-                ));
-                return;
-            }
-
-            resolve(stdout.toString("utf16le"));
-        });
-    });
-
-    return output
-        .replace(/\0/g, "")
-        .replace(/^\uFEFF/, "")
-        .split(/\r?\n/)
-        .map(value => value.trim())
-        .filter(Boolean);
-}
-
-/**
- * Finds an installed WSL distribution that has Node.js available.
- */
-
-async function getWslBunPath(distro: string): Promise<string> {
-    const bunPath = await runWslCapture([
-        "--distribution",
-        distro,
-        "--exec",
-        "bash",
-        "-lc",
-        'if [ -x "$HOME/.bun/bin/bun" ]; then printf "%s" "$HOME/.bun/bin/bun"; elif command -v bun >/dev/null 2>&1; then command -v bun; else exit 127; fi'
-    ]);
-
-    if (!bunPath) {
-        throw new Error("Bun was not found inside WSL.");
-    }
-
-    return bunPath;
-}
-
-const REQUIRED_WSL_DISTRO = "Ubuntu-24.04";
-
-async function detectUsableWSL(): Promise<string> {
-    const distributions = await getWslDistributions();
-
-    const distro = distributions.find(
-        name => name.toLowerCase() === REQUIRED_WSL_DISTRO.toLowerCase()
-    );
-
-    console.log(`Detected WSL distributions: ${distributions.join(", ")}`);
-    if (!distro) {
-        throw new Error(
-            `VaderJS Linux builds require ${REQUIRED_WSL_DISTRO}.\n\n` +
-            `Installed WSL distributions:\n` +
-            `${distributions.length ? distributions.join("\n") : "(none)"}\n\n` +
-            `Install the required distribution with:\n` +
-            `wsl --install -d ${REQUIRED_WSL_DISTRO}`
-        );
-    }
-
-    try {
-        const bunPath = await getWslBunPath(distro);
-        const version = await runWslCapture([
-            "--distribution",
-            distro,
-            "--exec",
-            bunPath,
-            "--version"
-        ]);
-
-        logInfo(`Using ${distro}`);
-        logInfo(`Bun version: ${version}`);
-
-        return distro;
-    } catch (error) {
-        throw new Error(
-            `Bun is not installed or could not run inside ${REQUIRED_WSL_DISTRO}.\n\n` +
-            `Install Bun inside Ubuntu 24.04:\n` +
-            `curl -fsSL https://bun.sh/install | bash\n\n` +
-            `Then verify:\n` +
-            `~/.bun/bin/bun --version\n\n` +
-            `Details: ${(error as Error).message}`
-        );
-    }
-}
-
-
-/**
- * Converts a Windows filesystem path into its WSL equivalent.
- */
-async function windowsPathToWsl(
-    distro: string,
-    windowsPath: string
-): Promise<string> {
-    return runWslCapture([
-        "--distribution",
-        distro,
-        "--exec",
-        "wslpath",
-        "-a",
-        windowsPath
-    ]);
-}
-
-/**
- * Converts a WSL filesystem path into a Windows-accessible path.
- */
-async function wslPathToWindows(
-    distro: string,
-    linuxPath: string
-): Promise<string> {
-    return runWslCapture([
-        "--distribution",
-        distro,
-        "--exec",
-        "wslpath",
-        "-w",
-        linuxPath
-    ]);
-}
-
-/**
- * Runs this build module inside WSL.
- *
- * The module is imported after changing to the project directory,
- * so PROJECT_ROOT and all existing build paths resolve in Linux.
- */
- 
-async function runLinuxBuildInWSL(
-    isDev = false
-): Promise<string> {
-    // Find a WSL distribution that has Bun installed.
-    const distro = await detectUsableWSL();
-
-    // Find Bun inside that distribution.
-    const bunPath = await getWslBunPath(distro);
-
-    // Convert Windows paths to Linux paths.
-    const linuxModulePath = await windowsPathToWsl(
-        distro,
-        fileURLToPath(import.meta.url)
-    );
-
-    const linuxProjectRoot = await windowsPathToWsl(
-        distro,
-        PROJECT_ROOT
-    );
-
-    logInfo(`Using WSL distribution: ${distro}`);
-    logInfo(`Using Bun: ${bunPath}`);
-
-    const workerScript = `
-        import { pathToFileURL } from "node:url";
-
-        const modulePath = ${JSON.stringify(linuxModulePath)};
-        const projectRoot = ${JSON.stringify(linuxProjectRoot)};
-        const isDev = ${JSON.stringify(isDev)};
-
-        try {
-            process.chdir(projectRoot);
-
-            const buildModule = await import(
-                pathToFileURL(modulePath).href
-            );
-
-            if (typeof buildModule.buildLinux !== "function") {
-                throw new Error("Could not find the buildLinux export.");
-            }
-
-            const output = await buildModule.buildLinux(isDev);
-
-            console.log(
-                "${WSL_RESULT_MARKER}" +
-                JSON.stringify({ output })
-            );
-        } catch (error) {
-            console.error(error?.stack || error);
-            process.exitCode = 1;
-        }
-    `;
-
-    logStep("Starting Linux build inside WSL");
-
-    const result = await new Promise<WslBuildResult>((resolve, reject) => {
-        const child = spawn(
-            WSL_EXE,
-            [
-                "--distribution",
-                distro,
-                "--exec",
-                bunPath,
-                "-e",
-                workerScript
-            ],
-            {
-                windowsHide: true,
-                stdio: ["ignore", "pipe", "pipe"]
-            }
-        );
-
-        let stdout = "";
-        let stderr = "";
-
-        child.stdout.on("data", data => {
-            stdout += data.toString();
-        });
-
-        child.stderr.on("data", data => {
-            stderr += data.toString();
-        });
-
-        child.once("error", reject);
-
-        child.once("close", code => {
-            const lines = stdout.split(/\r?\n/);
-
-            const resultLine = lines.find(line =>
-                line.startsWith(WSL_RESULT_MARKER)
-            );
-
-            const buildLogs = lines.filter(line =>
-                !line.startsWith(WSL_RESULT_MARKER)
-            ).join("\n").trim();
-
-            if (buildLogs) console.log(buildLogs);
-            if (stderr.trim()) console.error(stderr.trim());
-
-            if (code !== 0) {
-                reject(new Error(
-                    `Linux build inside WSL failed with exit code ${code}.`
-                ));
-                return;
-            }
-
-            if (!resultLine) {
-                reject(new Error(
-                    "WSL build finished without returning an output path."
-                ));
-                return;
-            }
-
-            try {
-                const parsed = JSON.parse(
-                    resultLine.slice(WSL_RESULT_MARKER.length)
-                ) as WslBuildResult;
-
-                if (!parsed.output) {
-                    throw new Error("Empty Linux build output path.");
-                }
-
-                resolve(parsed);
-            } catch (error) {
-                reject(error);
-            }
-        });
-    });
-
-    const windowsOutputPath = await wslPathToWindows(
-        distro,
-        result.output
-    );
-
-    logSuccess(`WSL Linux build completed: ${windowsOutputPath}`);
-
-    return windowsOutputPath;
-}
-
-
- 
-export async function buildLinux(isDev = false): Promise<string> {
-    /*
-     * Windows:
-     * Delegate the entire Linux build to WSL.
-     */
-    if (process.platform === "win32") {
-        return runLinuxBuildInWSL(isDev);
-    }
-
-    /*
-     * Native Linux:
-     * Continue using the existing Linux build pipeline.
-     */
+ export async function buildLinux(isDev = false) {
     if (process.platform !== "linux") {
         throw new Error(
-            "Linux native compilation requires Linux or Windows with WSL2."
+            "Linux native compilation requires a Linux build environment."
         );
     }
 
@@ -2588,10 +2202,9 @@ export async function buildLinux(isDev = false): Promise<string> {
         // Refresh native template on every build.
         await initLinuxTemplate(BUILD_DIR);
 
-        const projectDir = await findLinuxProjectDir(BUILD_DIR);
+        const projectDir =  await findLinuxProjectDir(BUILD_DIR);
 
         await embedFrontend(projectDir, isDev);
-
         await fs.access(path.join(projectDir, "view.cpp"));
 
         logInfo(`Using native source: ${projectDir}`);
@@ -2599,17 +2212,14 @@ export async function buildLinux(isDev = false): Promise<string> {
         await fs.access(path.join(DIST_DIR, "index.html"));
 
         logStep("Patching native source...");
-
         await patchNativeSource(projectDir);
-
+ 
         let outputDir: string;
-
         if (isDev) {
             const projectKey = createHash("sha256")
                 .update(path.resolve(PROJECT_ROOT))
                 .digest("hex")
                 .slice(0, 12);
-
             outputDir = path.join(
                 os.tmpdir(),
                 "vaderjs-linux-dev",
@@ -2619,7 +2229,6 @@ export async function buildLinux(isDev = false): Promise<string> {
             stagingDir = await fs.mkdtemp(
                 path.join(os.tmpdir(), "vaderjs-linux-")
             );
-
             outputDir = path.join(stagingDir, "output");
         }
 
@@ -2630,17 +2239,13 @@ export async function buildLinux(isDev = false): Promise<string> {
         );
 
         if (isDev) {
-            logSuccess(
-                `Linux development executable built: ${outputBinary}`
-            );
-
+            logSuccess(`Linux development executable built: ${outputBinary}`);
             return outputBinary;
         }
 
         const releaseBinary = await publishLinux(outputBinary);
 
         logStep("Creating Linux installer packages...");
-
         await packageLinux(releaseBinary);
 
         logSuccess("Linux native build completed.");
@@ -2657,6 +2262,6 @@ export async function buildLinux(isDev = false): Promise<string> {
             });
         }
     }
-} 
+}
 
 export default buildLinux;

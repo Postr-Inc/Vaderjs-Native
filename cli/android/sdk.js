@@ -11,7 +11,7 @@ export function findAndroidSdk() {
     process.platform === "win32" ? path.join(home, "AppData", "Local", "Android", "Sdk") : null,
     process.platform === "darwin" ? path.join(home, "Library", "Android", "sdk") : null,
     process.platform === "linux" ? path.join(home, "Android", "Sdk") : null,
-  ].filter((value): value is string => Boolean(value));
+  ].filter(value => Boolean(value));
 
   for (const candidate of [...new Set(candidates)]) {
     const sdk = path.resolve(candidate);

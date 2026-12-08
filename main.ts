@@ -387,44 +387,87 @@ async function copyIfNeeded(src: string, dest: string): Promise<void> {
   buildCache.set(cacheKey, { mtime: stat.mtimeMs, hash: await getFileHash(src) });
 }
 
-// --- BUILD LOGIC ---
-
-/**
- * Step 1: Transpile and bundle the core vaderjs library (cached)
+ /**
+ * Step 1: Transpile and bundle the core VaderJS runtime with code splitting.
+ *
+ * Emits (Bun bundler):
+ *   dist/src/vader/index.js            ← import-map target (stable name)
+ *   dist/src/vader/chunk-<hash>.js     ← lazy chunks (immutable-cacheable)
+ *   dist/src/vader/index.js.map + chunk-*.js.map
+ *
+ * Uses Bun's native bundler — no esbuild dependency for the runtime.
  */
-async function buildVaderCore(): Promise<void> {
+ async function buildVaderCore(): Promise<Record<string, string>> {
   if (!fsSync.existsSync(VADER_SRC_PATH)) {
     logger.error("VaderJS source not found:", VADER_SRC_PATH);
     throw new Error("Missing vaderjs dependency.");
   }
 
   const outDir = path.join(DIST_DIR, "src", "vader");
-  const mainOutput = path.join(outDir, "index.js");
-
-  // Check if rebuild is needed
-  if (!(await needsRebuild(VADER_SRC_PATH, mainOutput))) {
-    logger.info("VaderJS Core is up to date");
-    return;
+  
+  // Clean old chunks every time to prevent stale cache issues
+  if (fsSync.existsSync(outDir)) {
+    await fs.rm(outDir, { recursive: true, force: true });
   }
-
   await fs.mkdir(outDir, { recursive: true });
 
-  await build({
+  const result = await build({
     entrypoints: [VADER_SRC_PATH],
     outdir: outDir,
     target: "browser",
+    format: "esm",
+    bundle: true,
+    splitting: true,       // 🟢 Forces Bun to split dynamic imports
     minify: false,
     sourcemap: "external",
-    jsxFactory: "e",
-    jsxFragment: "Fragment",
-    jsxImportSource: "vaderjs",
-    external: [], // Bundle everything
+    jsx: {
+      runtime: "automatic",
+      importSource: "vaderjs-native",
+    },
+    naming: {
+      entry: "[name]-[hash].js",   // Bun will hash this
+      chunk: "[name]-[hash].js",   // Name chunks by the file they came from
+    },
+    define: {
+      "process.env.NODE_ENV": JSON.stringify(
+        process.env.VADER_DEV_MODE === "true" ? "development" : "production"
+      ),
+    },
+    metafile: true,
   });
 
-  // Update cache
-  const stat = await fs.stat(VADER_SRC_PATH);
-  const hash = await getFileHash(VADER_SRC_PATH);
-  buildCache.set(`${VADER_SRC_PATH}:${mainOutput}`, { mtime: stat.mtimeMs, hash });
+  if (!result.success) {
+    for (const log of result.logs) logger.error(String(log));
+    throw new Error("VaderJS runtime build failed.");
+  }
+
+  const chunks = result.outputs.filter((o) => o.kind === "chunk");
+  const entry = result.outputs.find((o) => o.kind === "entry-point");
+  if (!entry) throw new Error("No entrypoint found in Bun output.");
+
+  const entryFileName = path.basename(entry.path);
+
+  // 🟢 Build the exact import map to prevent trailing slash/directory 404s
+  const importMap: Record<string, string> = {
+    "vaderjs-native": `./src/vader/${entryFileName}`,
+    "vaderjs": `./src/vader/${entryFileName}`, // Fallback for Bun's occasional alias
+    "vaderjs-native/": "./src/vader/",         // Wildcard fallback
+    "vaderjs/": "./src/vader/",                // Wildcard fallback
+  };
+
+  // Map each specific chunk directly
+  for (const chunk of chunks) {
+    const base = path.basename(chunk.path); // e.g., "router-abc123.js"
+    const moduleName = base.split("-")[0];  // e.g., "router"
+    importMap[`vaderjs-native/${moduleName}`] = `./src/vader/${base}`;
+    importMap[`vaderjs/${moduleName}`] = `./src/vader/${base}`;
+  }
+
+  logger.info(`✅ VaderJS runtime split into ${chunks.length} chunk(s):`);
+  for (const c of chunks) logger.info(`  ${path.basename(c.path)}`);
+  logger.info(`✅ Generated ${Object.keys(importMap).length} import map entries.`);
+
+  return importMap;
 }
 
 /**
@@ -504,7 +547,7 @@ async function preprocessSources(srcDir: string, tempDir: string): Promise<void>
 /**
  * Step 4: Build the application's source code from the preprocessed temp directory
  */
-async function buildSrc(): Promise<void> {
+ async function buildSrc(): Promise<void> {
   if (!fsSync.existsSync(SRC_DIR)) return;
 
   // Clean temp dir if exists
@@ -542,29 +585,37 @@ async function buildSrc(): Promise<void> {
   for (let i = 0; i < entrypoints.length; i += CHUNK_SIZE) {
     const chunk = entrypoints.slice(i, i + CHUNK_SIZE);
 
-    await build({
+    const result = await build({
       entrypoints: chunk,
       outdir: outDir,
       root: TEMP_SRC_DIR,
       naming: { entry: "[dir]/[name].js" },
-      jsxFactory: "e",
-      jsxFragment: "Fragment",
-      jsxImportSource: "vaderjs-native",
       target: "browser",
-      publicPath: "/",
-      env: 'inline',
+      format: "esm",
+      bundle: true,          // ← IMPORTANT: see note below
+      splitting: false,      // src/ is per-file; the runtime owns the chunking
+      sourcemap: "external",
       minify: false,
-      assetNaming: "assets/[name]-[hash].[ext]",
+      jsx: { runtime: "automatic", importSource: "vaderjs-native" },
+      env: "inline",
+      publicPath: "/",
       loader: {
-        '.png': 'file',
-        '.svg': 'file',
-        '.txt': 'text',
-        '.json': 'json'
+        ".png": "file",
+        ".svg": "file",
+        ".txt": "text",
+        ".json": "json",
       },
-
-      external: ["vaderjs-native"],
-      splitting: false,
+      // Keep the runtime AND its subpaths as bare specifiers so the
+      // import map resolves them at runtime, not the bundler.
+      external: ["vaderjs-native", "vaderjs-native/*"],
+      plugins: [publicAssetPlugin()],
+      metafile: true,
     });
+
+    if (!result.success) {
+      for (const log of result.logs) logger.error(String(log));
+      throw new Error(`Failed to build /src chunk ${i / CHUNK_SIZE + 1}`);
+    }
   }
 }
 
@@ -712,14 +763,23 @@ const devClientScript = `
  };
 </script>
 `;
+ async function buildSPAHtml(
+  isDev = false,
+  importMap: Record<string, string> = {}
+): Promise<void> {
+  const importMapScript = `
+<script type="importmap">
+${JSON.stringify({ imports: importMap }, null, 2)}
+</script>
+`.trim();
 
-async function buildSPAHtml(isDev = false): Promise<void> {
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${config.app?.name ?? "Vader App"}</title>
+  ${importMapScript}
   ${htmlInjections.join("\n")}
 </head>
 <body>
@@ -730,9 +790,10 @@ async function buildSPAHtml(isDev = false): Promise<void> {
 </html>`;
 
   await fs.writeFile(path.join(DIST_DIR, "index.html"), html);
+  logger.info(`Wrote dist/index.html with ${Object.keys(importMap).length} import map entries.`);
 }
 
-async function buildRouteComponents(isDev: boolean): Promise<Record<string, string>> {
+ async function buildRouteComponents(isDev: boolean): Promise<Record<string, string>> {
   const routeFiles = await findRouteFiles();
   const routeMap: Record<string, string> = {};
 
@@ -741,19 +802,13 @@ async function buildRouteComponents(isDev: boolean): Promise<Record<string, stri
     return routeMap;
   }
 
-  // Create routes directory
   const routesDir = path.join(DIST_DIR, "routes");
   await fs.mkdir(routesDir, { recursive: true });
 
-  // Build each route component separately
   for (const routeFile of routeFiles) {
-    // Determine route path from file structure
     const relativePath = path.relative(PROJECT_ROOT, routeFile);
     let routePath = "/";
 
-    // Convert file path to route path
-    // Example: src/pages/home/index.tsx -> /home
-    // Example: src/pages/about.tsx -> /about
     if (relativePath.includes("src/pages/")) {
       routePath = "/" + relativePath
         .replace("src/pages/", "")
@@ -768,32 +823,38 @@ async function buildRouteComponents(isDev: boolean): Promise<Record<string, stri
         .replace(/\/$/, "");
     }
 
-    // Handle root route
     if (routePath === "/index") routePath = "/";
 
-    // Generate component name from route
     const componentName = routePath === "/" ? "Home" :
       routePath.slice(1).split('/').map(part =>
         part.charAt(0).toUpperCase() + part.slice(1)
       ).join('');
 
-    // Build the component
     const outputFile = `${componentName}.js`;
-    const outputPath = path.join(routesDir, outputFile);
 
-    await build({
+   const result = await build({
       entrypoints: [routeFile],
       outdir: routesDir,
-      naming: { entry: componentName + ".js" },
+      naming: { entry: outputFile },
       target: "browser",
+      format: "esm",
+      bundle: true,
+      splitting: false,
       minify: !isDev,
       sourcemap: isDev ? "inline" : "external",
-      jsxFactory: "Vader.createElement",
-      env: 'inline',
-      jsxFragment: "Fragment",
-      plugins: [publicAssetPlugin()],
-      external: ["vaderjs-native"],
+      jsx: { runtime: "automatic", importSource: "vaderjs-native" },
+      env: "inline",
+      publicPath: "/",
+      // 🟢 Add the plugin here too
+      plugins: [publicAssetPlugin(), externalVaderPlugin()],
+      external: ["vaderjs-native", "vaderjs-native/*"],
+      metafile: true,
     });
+
+    if (!result.success) {
+      for (const log of result.logs) logger.error(String(log));
+      throw new Error(`Failed to build route ${routePath}`);
+    }
 
     routeMap[routePath] = `./routes/${outputFile}`;
   }
@@ -801,65 +862,101 @@ async function buildRouteComponents(isDev: boolean): Promise<Record<string, stri
   return routeMap;
 }
 
+function externalVaderPlugin() {
+  return {
+    name: "external-vader",
+    setup(build: any) {
+      // Intercept any import starting with "vaderjs"
+      build.onResolve({ filter: /^vaderjs/ }, (args: any) => {
+        return { 
+          path: args.path, 
+          external: true 
+        };
+      });
+    },
+  };
+}
+ async function buildAppEntry(isDev: boolean): Promise<void> {
+ const appFile = findAppFile();
+  if (!appFile) throw new Error("Missing App.tsx/App.jsx in project root");
 
-
-async function buildAppEntry(isDev: boolean): Promise<void> {
-  const appFile = findAppFile();
-
-  if (!appFile) {
-    logger.error("No App.tsx or App.jsx found in project root!");
-    throw new Error("Missing App.tsx/App.jsx in project root");
-  }
-
-  // Build the App component
-  await build({
+  const result = await build({
     entrypoints: [appFile],
     outdir: DIST_DIR,
+    root: PROJECT_ROOT,
     target: "browser",
+    format: "esm",
+    bundle: true,
+    splitting: true, // Keep this true
     minify: !isDev,
     sourcemap: isDev ? "inline" : "external",
-    jsxFactory: "Vader.createElement",
-    jsxFragment: "Fragment",
+    jsx: { runtime: "automatic", importSource: "vaderjs-native" },
     env: "inline",
-    naming: "App.js",
+    naming: { entry: "_App.js" },
     plugins: [publicAssetPlugin()],
-    external: ["./routes.manifest.js"],
+    external: [
+      "vaderjs-native", 
+      "vaderjs-native/*",
+      // 🟢 FORCE BUN TO LEAVE THESE DYNAMIC IMPORTS ALONE:
+      "*.tsx", 
+      "*.ts"
+    ],
   });
+
+  if (!result.success) {
+    for (const log of result.logs) logger.error(String(log));
+    throw new Error("App build failed.");
+  }
 }
 
+  // 2. Emit the index.js shim that mounts App.
+  const shim = `
+import * as Vader from "vaderjs-native";
+import App from "./_App.js";
+
+const root = document.getElementById("app");
+if (!root) throw new Error("#app container not found");
+
+Vader.render(Vader.createElement(App, null), root);
+`.trim();
+
+  await fs.writeFile(path.join(DIST_DIR, "index.js"), shim, "utf8");
+  logger.info("Wrote dist/index.js shim (mounts App via vaderjs-native)");
+ 
 async function buildMainRuntime(isDev: boolean): Promise<void> {
 
 }
 
-async function buildSPA(isDev: boolean): Promise<void> {
+ async function buildSPA(isDev: boolean): Promise<void> {
   logger.step("Building SPA");
 
-  // 1. Generate single HTML file
-  await buildSPAHtml(isDev);
+  // 🟢 Capture the full import map from the runtime build
+  const importMap = await buildVaderCore();
+
+  // 1. Generate single HTML file using the exact map
+  await buildSPAHtml(isDev, importMap);
 
   // 2. Build route components separately
-  const routeMap = await buildRouteComponents(isDev);
+  await buildRouteComponents(isDev);
 
-
-  // 4. Build App component
+  // 3. Build App component
   await buildAppEntry(isDev);
 
-  // 5. Build main runtime that ties everything together
+  // 4. Build main runtime that ties everything together
   await buildMainRuntime(isDev);
 }
-
-async function buildMPA(isDev: boolean): Promise<void> {
+ async function buildMPA(isDev: boolean): Promise<void> {
   logger.step("Building MPA (Single page with all routes bundled)");
 
   const appFile = findAppFile();
-
   if (!appFile) {
     logger.warn("No App.tsx or App.jsx found for MPA mode.");
     return;
   }
 
-  // For MPA, just bundle everything together
-  await buildSPAHtml(isDev);
+  // 🟢 Capture the full import map
+  const importMap = await buildVaderCore();
+  await buildSPAHtml(isDev, importMap);
 
   if (isDev) {
     const options: BuildOptions = {
@@ -868,6 +965,7 @@ async function buildMPA(isDev: boolean): Promise<void> {
       outfile: path.join(DIST_DIR, "index.js"),
       bundle: true,
       platform: "browser",
+      format: "esm",
       minify: false,
       sourcemap: "inline",
       jsxFactory: "Vader.createElement",
@@ -880,6 +978,7 @@ async function buildMPA(isDev: boolean): Promise<void> {
         ".txt": "text",
         ".json": "json",
       },
+      external: ["vaderjs-native", "vaderjs-native/*"],
       plugins: [publicAssetPlugin()],
     };
 
@@ -890,19 +989,27 @@ async function buildMPA(isDev: boolean): Promise<void> {
     return;
   }
 
-  // Build single bundle with all routes for production.
-  await build({
+  // Production — Bun bundler path
+  const result = await build({
     entrypoints: [appFile],
     outdir: DIST_DIR,
     target: "browser",
+    format: "esm",
+    bundle: true,
+    splitting: false,
     minify: !isDev,
     sourcemap: isDev ? "inline" : "external",
-    jsxFactory: "Vader.createElement",
-    jsxFragment: "Fragment",
-    naming: "index.js",
+    jsx: { runtime: "automatic", importSource: "vaderjs-native" },
+    naming: { entry: "index.js" },
     plugins: [publicAssetPlugin()],
-    external: [],
+    external: ["vaderjs-native", "vaderjs-native/*"],
+    metafile: true,
   });
+
+  if (!result.success) {
+    for (const log of result.logs) logger.error(String(log));
+    throw new Error("MPA build failed");
+  }
 }
 
 async function buildAppEntrypoints(isDev = false): Promise<void> {
@@ -913,7 +1020,7 @@ async function buildAppEntrypoints(isDev = false): Promise<void> {
     return;
   }
 
-  if (config.build_type === "spa") {
+  if (config.platforms?.web.build_type === "spa") {
     await buildSPA(isDev);
   } else {
     await buildMPA(isDev);
@@ -945,9 +1052,8 @@ export async function buildAll(isDev = false): Promise<void> {
 
   // Run build steps in optimal order with parallelization where possible
   const buildSteps = [
-    ...(config.build_type === "spa"
-      ? [
-        { name: "Building VaderJS Core", fn: buildVaderCore },
+    ...(config.platforms?.web.build_type === "spa"
+      ? [ 
         { name: "Building App Source (/src)", fn: buildSrc },
       ]
       : []),
