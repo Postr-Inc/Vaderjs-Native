@@ -28,7 +28,7 @@ import { ErrorBoundary, useErrorBoundary, reportError, isDevMode } from "./core/
 import { onRenderComplete } from "./core/scheduler";
 import type { VNode } from "./core/element";
 
-
+export { FS, secureStore } from "./core/storage";
 // ─── Eager core re-exports (renderer + hooks + element) ───────────────────
 export {
   createElement, createTextElement, Fragment, component,
@@ -45,11 +45,12 @@ export {
    platform
 } from "./core/storage";
 export type { Context, Hook } from "./core/hooks";
-
+export { nativeHttp } from "./core/http";    
+ 
 export { render, update, DevTools } from "./core/render";
 
 export { ErrorBoundary, useErrorBoundary, reportError, isDevMode } from "./core/error-boundary";
-
+export {   App, usePermission } from "./core/native";
 export { onRenderComplete } from "./core/scheduler";
 export type { RenderCompleteInfo, VaderRendererStats, CommitKind } from "./core/scheduler";
 
