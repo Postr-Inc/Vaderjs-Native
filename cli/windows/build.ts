@@ -175,6 +175,7 @@ export async function buildWindows(isDev = false) {
         logInfo("Initializing windows-src from remote binary...");
         await fs.mkdir(BUILD_DIR, { recursive: true });
         await initWindowsTemplate(pkg.binaryVersion);
+        await runCommand("dotnet", ["restore", BUILD_DIR, "/m"]);
     }
 
     const projectFolderName = "App1";
@@ -195,7 +196,9 @@ export async function buildWindows(isDev = false) {
         await runCommand("dotnet", [
             "build", csprojPath,
             "-c", "Debug",
-            `-p:AssemblyName=${exeName}`,
+            "/m",
+            "--no-restore",
+            `-p:AssemblyName=${exeName}`
             "-p:OutputType=WinExe",
             "--nologo"
         ]);
@@ -204,6 +207,8 @@ export async function buildWindows(isDev = false) {
         await runCommand("dotnet", [
             "publish", csprojPath,
             "-c", "Release",
+            "/m",
+            "--no-restore",
             "-r", "win-x64",
             "--self-contained", "true",
             "-p:PublishSingleFile=true",
