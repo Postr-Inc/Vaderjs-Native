@@ -24,12 +24,15 @@ function ask(question: string): Promise<string> {
 
 async function run(cmd: string, args: string[] = []) {
   const proc = Bun.spawn([cmd, ...args], {
+    cwd,
     stdout: "inherit",
     stderr: "inherit",
   });
 
   const code = await proc.exited;
-  if (code !== 0) process.exit(code);
+  if (code !== 0) {
+    throw new Error(`Command failed: ${cmd} ${args.join(" ")} (exit ${code})`);
+  }
 }
 
 function logSection(title: string) {
@@ -138,7 +141,13 @@ export async function initProject(dir?: string) {
 
   /* ---------------- port ---------------- */
 
-  const port = (await ask("Enter dev server port (default 5173):")) || "5173";
+  const portInput = (await ask("Enter dev server port (default 5173):")) || "5173";
+  const port = Number(portInput);
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error("Invalid port. Choose a number between 1 and 65535.");
+    process.exit(1);
+  }
 
   /* ---------------- starter app ---------------- */
 
@@ -149,6 +158,7 @@ export async function initProject(dir?: string) {
 
   const starterKeys = Object.keys(STARTER_APPS) as Array<keyof typeof STARTER_APPS>;
   const starterKey = starterKeys[Number(await ask(`Choose (1-${starterKeys.length}):`)) - 1];
+
   if (!starterKey) {
     console.error("Invalid starter app choice.");
     process.exit(1);
@@ -157,6 +167,7 @@ export async function initProject(dir?: string) {
   /* ---------------- framework ---------------- */
 
   let frameworkKey: string;
+
   if (starterKey === "todo") {
     frameworkKey = "daisyui";
     console.log("Using VaderUI (DaisyUI) for the Todo starter.");
@@ -164,11 +175,12 @@ export async function initProject(dir?: string) {
     console.log("\nSelect UI framework:");
 
     const keys = Object.keys(UI_FRAMEWORKS);
-    keys.forEach((k, i) => {
-      console.log(`  ${i + 1}. ${UI_FRAMEWORKS[k].name}`);
+    keys.forEach((key, index) => {
+      console.log(`  ${index + 1}. ${UI_FRAMEWORKS[key].name}`);
     });
 
     frameworkKey = keys[Number(await ask(`Choose (1-${keys.length}):`)) - 1];
+
     if (!frameworkKey || !UI_FRAMEWORKS[frameworkKey]) {
       console.error("Invalid UI framework choice.");
       process.exit(1);
@@ -181,8 +193,8 @@ export async function initProject(dir?: string) {
 
   logSection("📁 Creating project structure");
 
-  for (const d of ["app", "src", "public"]) {
-    await fs.mkdir(path.join(projectDir, d), { recursive: true });
+  for (const directory of ["app", "src", "public"]) {
+    await fs.mkdir(path.join(projectDir, directory), { recursive: true });
   }
 
   /* ------------------------------------------------ framework configs ------------------------------------------------ */
@@ -496,15 +508,13 @@ export const router = createRouter({
 });
 `;
 
-  await fs.writeFile(
-    path.join(projectDir, "src/router.tsx"),
-    routerCode
-  );
+  await fs.writeFile(path.join(projectDir, "src/router.tsx"), routerCode);
 
   /* ------------------------------------------------ App.tsx wrapper ------------------------------------------------ */
 
+  // CSS is managed by VaderJS importCSS and injected into the generated HTML.
+  // Keep application entrypoints free of CSS imports to avoid duplicate bundling.
   const appWrapper = `
-${framework.requiresRootCss ? 'import "./root.css";\n' : ""}${starterKey !== "todo" ? 'import "./src/starter.css";\n' : ""}
 import * as Vader from "vaderjs-native";
 import { useRoute } from "vaderjs-native/router";
 import { router } from "./src/router";
@@ -520,6 +530,7 @@ function App() {
   const Component = route.route.component;
   return <Component />;
 }
+
 Vader.render(Vader.createElement(App), document.getElementById("app"));
 export default App;
 `;
@@ -556,6 +567,24 @@ export default App;
     ? `[${framework.pluginRef}]`
     : `[]`;
 
+  // Register only browser-ready CSS files.
+  // root.css is consumed by Tailwind and compiled to public/styles.css.
+  const globalStyles: string[] = [];
+
+  if (framework.requiresRootCss) {
+    globalStyles.push("./public/styles.css");
+  }
+
+  if (starterKey !== "todo") {
+    globalStyles.push("./src/starter.css");
+  }
+
+  const importCSSConfig = globalStyles.length
+    ? `importCSS: {
+    files: ${JSON.stringify(globalStyles, null, 2).replace(/\n/g, "\n    ")}
+  },`
+    : "";
+
   const config = `
 ${pluginImport}
 import defineConfig from "vaderjs-native/config";
@@ -565,15 +594,17 @@ export default defineConfig({
     port: ${port}
   },
 
+  ${importCSSConfig}
+
   app: {
-    name: "${name}",
-    id: "com.example.${name}",
+    name: ${JSON.stringify(name)},
+    id: ${JSON.stringify(`com.example.${name}`)},
     version: { code: 1, name: "1.0.0" },
   },
 
   platforms: {
     web: {
-      title: "${name}",
+      title: ${JSON.stringify(name)},
       themeColor: "#111827"
     }
   },
@@ -589,7 +620,13 @@ export default defineConfig({
 
   /* ------------------------------------------------ package.json ------------------------------------------------ */
 
-  const pkg = {
+  const pkg: {
+    name: string;
+    version: string;
+    type: string;
+    dependencies: Record<string, string>;
+    devDependencies: Record<string, string>;
+  } = {
     name,
     version: "1.0.0",
     type: "module",
@@ -599,12 +636,12 @@ export default defineConfig({
     devDependencies: {},
   };
 
-  framework.runtimeDeps?.forEach((d: string) => {
-    pkg.dependencies[d] = "latest";
+  framework.runtimeDeps?.forEach((dependency: string) => {
+    pkg.dependencies[dependency] = "latest";
   });
 
-  framework.devDeps?.forEach((d: string) => {
-    pkg.devDependencies[d] = "latest";
+  framework.devDeps?.forEach((dependency: string) => {
+    pkg.devDependencies[dependency] = "latest";
   });
 
   await fs.writeFile(
@@ -617,4 +654,15 @@ export default defineConfig({
   await run("bun", ["install"]);
 
   console.log(`\n✅ Project ready → http://localhost:${port}`);
+}
+
+/* ------------------------------------------------ cli entry ------------------------------------------------ */
+
+if (import.meta.main) {
+  const target = process.argv[2];
+  initProject(target).catch(error => {
+    console.error("\n❌ Project initialization failed:");
+    console.error(error);
+    process.exitCode = 1;
+  });
 }

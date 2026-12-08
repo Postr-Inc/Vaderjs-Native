@@ -89,6 +89,10 @@ export type Config = {
   }
   host?: string;
 
+  importCSS?: {
+    files: string[];
+  }
+
   /** Plugin system */
   plugins?: any[];
   generateTypes?: boolean;

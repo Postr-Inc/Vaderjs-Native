@@ -116,6 +116,7 @@ class Router {
       this.handleLocationChange();
     });
 
+    Vader.update();
     this.handleLocationChange();
     this.ready = true;
   }

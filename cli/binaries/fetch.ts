@@ -4,7 +4,7 @@ import fsPromises from "fs/promises";
 import https from "https";
 import extract from "extract-zip";
 import { logger } from "../logger.js";
-import { getVaderCacheDir } from "../cache.js";
+import { getVaderCacheDir } from "../cache.js"
 
 const CACHE_ROOT = path.join(getVaderCacheDir(), "binaries");
 

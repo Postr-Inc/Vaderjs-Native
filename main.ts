@@ -5,9 +5,9 @@ import { context as createBuildContext, type BuildOptions } from "esbuild";
 import fs from "fs/promises";
 import fsSync from "fs";
 import path from "path";
-import { initProject  } from "./cli";
+import { initProject } from "./cli";
 import { logger, timedStep } from "./cli/logger";
-import { colors } from "./cli/logger"; 
+import { colors } from "./cli/logger";
 import { androidDev } from "./cli/android/dev.js";
 import { buildAndroid } from "./cli/android/build";
 import { buildWindows } from "./cli/windows/build";
@@ -73,7 +73,7 @@ class FileWatcher {
     if (this.shouldIgnorePath(dirPath) || !fsSync.existsSync(dirPath)) {
       return;
     }
-    
+
     try {
       // Close existing watcher if any
       if (this.watchers.has(dirPath)) {
@@ -83,23 +83,23 @@ class FileWatcher {
           // Ignore close errors
         }
       }
-      
+
       // Create new watcher
       const watcher = fsSync.watch(dirPath, { recursive }, (eventType: string, filename: string | null) => {
         if (!filename) return;
-        
+
         const changedFile = path.join(dirPath, filename);
         const normalizedChanged = path.normalize(changedFile);
-        
+
         // Skip if file should be ignored
         if (this.shouldIgnorePath(normalizedChanged)) {
           return;
         }
-        
+
         // Check if this is a file we care about
         if (this.shouldTriggerRebuild(normalizedChanged)) {
           logger.info(`File changed: ${path.relative(PROJECT_ROOT, normalizedChanged)}`);
-          
+
           // Only trigger if not already rebuilding and cooldown has passed
           const now = Date.now();
           if (!this.isRebuilding && (now - this.lastRebuildTime) > this.REBUILD_COOLDOWN) {
@@ -111,13 +111,13 @@ class FileWatcher {
           }
         }
       });
-      
+
       watcher.on('error', (err: Error) => {
         logger.warn(`Watcher error on ${dirPath}:`, err.message);
       });
-      
+
       this.watchers.set(dirPath, watcher);
-      
+
       logger.info(`Watching directory: ${path.relative(PROJECT_ROOT, dirPath)}`);
     } catch (err: any) {
       logger.warn(`Could not watch directory ${dirPath}:`, err.message);
@@ -209,13 +209,13 @@ const vaderAPI: VaderAPI = {
 export async function loadConfig(projectDir?: string): Promise<Config> {
   projectDir = projectDir || process.cwd();
   const configKey = `config-${projectDir}`;
-  
+
   const configPathJs = path.join(projectDir, "vaderjs.config.js");
   const configPathTs = path.join(projectDir, "vaderjs.config.ts");
-  
+
   let configPath: string | null = null;
   let stat: any = null;
-  
+
   // Find which config file exists
   try {
     stat = await fs.stat(configPathTs);
@@ -228,20 +228,20 @@ export async function loadConfig(projectDir?: string): Promise<Config> {
       return {}; // No config file
     }
   }
-  
+
   // Check cache
   if (stat && configPath) {
     const cached = configCache.get(configKey);
     if (cached && cached.mtime === stat.mtimeMs) {
       return cached.config;
     }
-    
+
     // Load config
     const userConfig = (await import(`file://${configPath}`)).default;
     configCache.set(configKey, { config: userConfig, mtime: stat.mtimeMs });
     return userConfig;
   }
-  
+
   return {};
 }
 
@@ -249,9 +249,9 @@ export function defineConfig(config: Config): Config {
   return config;
 }
 
-async function runPluginHook(hookName: string): Promise<void> { 
+async function runPluginHook(hookName: string): Promise<void> {
   if (!config.plugins) return;
-  
+
   const pluginPromises = config.plugins.map(async (plugin) => {
     if (typeof plugin[hookName] === "function") {
       try {
@@ -261,7 +261,7 @@ async function runPluginHook(hookName: string): Promise<void> {
       }
     }
   });
-  
+
   await Promise.all(pluginPromises);
 }
 
@@ -275,41 +275,41 @@ function findAppFile(): string | null {
     path.join(PROJECT_ROOT, "App.ts"),
     path.join(PROJECT_ROOT, "App.js")
   ];
-  
+
   for (const appPath of possiblePaths) {
     if (fsSync.existsSync(appPath)) {
       return appPath;
     }
   }
-  
+
   return null;
 }
 
 // Helper to find route files in src/pages or src/routes
 async function findRouteFiles(): Promise<string[]> {
   const routes: string[] = [];
-  
+
   // Look for pages in src/pages or src/routes
   const possibleDirs = [
     path.join(PROJECT_ROOT, "src", "pages"),
     path.join(PROJECT_ROOT, "src", "routes")
   ];
-  
+
   for (const dir of possibleDirs) {
     if (fsSync.existsSync(dir)) {
       await collectRouteFiles(dir, routes);
     }
   }
-  
+
   return routes;
 }
 
 async function collectRouteFiles(dir: string, routes: string[]): Promise<void> {
   const entries = await fs.readdir(dir, { withFileTypes: true });
-  
+
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
-    
+
     if (entry.isDirectory()) {
       await collectRouteFiles(fullPath, routes);
     } else if (entry.name.endsWith('.tsx') || entry.name.endsWith('.jsx')) {
@@ -334,23 +334,23 @@ async function needsRebuild(sourcePath: string, destPath: string): Promise<boole
       fs.stat(sourcePath),
       fs.stat(destPath).catch(() => null)
     ]);
-    
+
     if (!destStat) return true;
-    
+
     const cacheKey = `${sourcePath}:${destPath}`;
     const cached = buildCache.get(cacheKey);
-    
+
     if (cached && cached.mtime === sourceStat.mtimeMs) {
       return false;
     }
-    
+
     // Check if content changed
     const hash = await getFileHash(sourcePath);
     if (cached && cached.hash === hash) {
       buildCache.set(cacheKey, { mtime: sourceStat.mtimeMs, hash });
       return false;
     }
-    
+
     return true;
   } catch {
     return true;
@@ -367,7 +367,7 @@ async function parallelForEach<T>(
   for (let i = 0; i < items.length; i += concurrency) {
     chunks.push(items.slice(i, i + concurrency));
   }
-  
+
   for (const chunk of chunks) {
     await Promise.all(chunk.map((item, index) => callback(item, index)));
   }
@@ -377,12 +377,12 @@ async function copyIfNeeded(src: string, dest: string): Promise<void> {
   const cacheKey = `copy-${src}`;
   const stat = await fs.stat(src).catch(() => null);
   if (!stat) return;
-  
+
   const cached = buildCache.get(cacheKey);
   if (cached && cached.mtime === stat.mtimeMs) {
     return;
   }
-  
+
   await fs.copyFile(src, dest);
   buildCache.set(cacheKey, { mtime: stat.mtimeMs, hash: await getFileHash(src) });
 }
@@ -400,7 +400,7 @@ async function buildVaderCore(): Promise<void> {
 
   const outDir = path.join(DIST_DIR, "src", "vader");
   const mainOutput = path.join(outDir, "index.js");
-  
+
   // Check if rebuild is needed
   if (!(await needsRebuild(VADER_SRC_PATH, mainOutput))) {
     logger.info("VaderJS Core is up to date");
@@ -408,7 +408,7 @@ async function buildVaderCore(): Promise<void> {
   }
 
   await fs.mkdir(outDir, { recursive: true });
-  
+
   await build({
     entrypoints: [VADER_SRC_PATH],
     outdir: outDir,
@@ -420,7 +420,7 @@ async function buildVaderCore(): Promise<void> {
     jsxImportSource: "vaderjs",
     external: [], // Bundle everything
   });
-  
+
   // Update cache
   const stat = await fs.stat(VADER_SRC_PATH);
   const hash = await getFileHash(VADER_SRC_PATH);
@@ -441,9 +441,9 @@ function publicAssetPlugin() {
       build.onLoad({ filter: /\.(js|ts|jsx|tsx|html)$/ }, async (args: any) => {
         const stat = await fs.stat(args.path).catch(() => null);
         if (!stat) return null;
-        
+
         let code = await fs.readFile(args.path, "utf8");
-        
+
         // Process asset paths in parallel
         const assetMatches = [...code.matchAll(/\{\{public:(.+?)\}\}/g)];
         const processedAssets = await Promise.all(
@@ -459,7 +459,7 @@ function publicAssetPlugin() {
             }
           })
         );
-        
+
         for (const { match, replacement } of processedAssets) {
           code = code.replace(match, replacement);
         }
@@ -482,13 +482,13 @@ function getLoader(filepath: string): string {
  */
 async function preprocessSources(srcDir: string, tempDir: string): Promise<void> {
   await fs.mkdir(tempDir, { recursive: true });
-  
+
   const entries = await fs.readdir(srcDir, { withFileTypes: true });
-  
+
   await parallelForEach(entries, async (entry) => {
     const srcPath = path.join(srcDir, entry.name);
     const destPath = path.join(tempDir, entry.name);
-    
+
     if (entry.isDirectory()) {
       await preprocessSources(srcPath, destPath);
     } else if (/\.(tsx|jsx|ts|js)$/.test(entry.name)) {
@@ -500,20 +500,20 @@ async function preprocessSources(srcDir: string, tempDir: string): Promise<void>
     }
   });
 }
- 
+
 /**
  * Step 4: Build the application's source code from the preprocessed temp directory
  */
 async function buildSrc(): Promise<void> {
   if (!fsSync.existsSync(SRC_DIR)) return;
-  
+
   // Clean temp dir if exists
   if (fsSync.existsSync(TEMP_SRC_DIR)) {
     await fs.rm(TEMP_SRC_DIR, { recursive: true, force: true });
   }
-  
+
   await preprocessSources(SRC_DIR, TEMP_SRC_DIR);
-  
+
   const entrypoints: string[] = [];
   function collectEntries(dir: string): void {
     const items = fsSync.readdirSync(dir, { withFileTypes: true });
@@ -526,22 +526,22 @@ async function buildSrc(): Promise<void> {
       }
     }
   }
-  
+
   collectEntries(TEMP_SRC_DIR);
-  
+
   if (entrypoints.length === 0) {
     logger.info("No source files found in /src to build.");
     return;
   }
-  
+
   const outDir = path.join(DIST_DIR, "src");
   await fs.mkdir(outDir, { recursive: true });
-  
+
   // Build in chunks to avoid memory issues
   const CHUNK_SIZE = 10;
   for (let i = 0; i < entrypoints.length; i += CHUNK_SIZE) {
     const chunk = entrypoints.slice(i, i + CHUNK_SIZE);
-    
+
     await build({
       entrypoints: chunk,
       outdir: outDir,
@@ -554,14 +554,14 @@ async function buildSrc(): Promise<void> {
       publicPath: "/",
       env: 'inline',
       minify: false,
-        assetNaming: "assets/[name]-[hash].[ext]",
+      assetNaming: "assets/[name]-[hash].[ext]",
       loader: {
-    '.png':  'file', 
-    '.svg': 'file',
-    '.txt': 'text',
-    '.json': 'json'
-  },
-       
+        '.png': 'file',
+        '.svg': 'file',
+        '.txt': 'text',
+        '.json': 'json'
+      },
+
       external: ["vaderjs-native"],
       splitting: false,
     });
@@ -573,15 +573,15 @@ async function buildSrc(): Promise<void> {
  */
 async function copyPublicAssets(): Promise<void> {
   if (!fsSync.existsSync(PUBLIC_DIR)) return;
-  
+
   await fs.mkdir(DIST_DIR, { recursive: true });
-  
+
   const items = await fs.readdir(PUBLIC_DIR, { withFileTypes: true });
-  
+
   await parallelForEach(items, async (item) => {
     const srcPath = path.join(PUBLIC_DIR, item.name);
     const destPath = path.join(DIST_DIR, item.name);
-    
+
     if (item.isDirectory()) {
       await copyPublicAssetsRecursive(srcPath, destPath);
     } else {
@@ -593,17 +593,105 @@ async function copyPublicAssets(): Promise<void> {
 async function copyPublicAssetsRecursive(srcDir: string, destDir: string): Promise<void> {
   await fs.mkdir(destDir, { recursive: true });
   const items = await fs.readdir(srcDir, { withFileTypes: true });
-  
+
   await parallelForEach(items, async (item) => {
     const srcPath = path.join(srcDir, item.name);
     const destPath = path.join(destDir, item.name);
-    
+
     if (item.isDirectory()) {
       await copyPublicAssetsRecursive(srcPath, destPath);
     } else {
       await copyIfNeeded(srcPath, destPath);
     }
   });
+}
+
+/**
+ * Build configured global CSS entrypoints and register their stylesheet links
+ * for insertion into the generated HTML document's <head>.
+ *
+ * CSS is bundled per configured entrypoint, so CSS @import statements and
+ * referenced assets are resolved by the bundler. Output filenames are
+ * deterministic and prefixed with the entry index to avoid basename clashes.
+ */
+async function buildStyles(isDev = false): Promise<void> {
+  const styleFiles = config.importCSS?.files ?? [];
+
+  if (styleFiles.length === 0) {
+    logger.info("No global styles configured.");
+    return;
+  }
+
+  const stylesDir = path.join(DIST_DIR, "styles");
+  await fs.mkdir(stylesDir, { recursive: true });
+
+  logger.step("Building global styles");
+  logger.info(`Loaded global styles: ${JSON.stringify(styleFiles)}`);
+  logger.info(`Project root: ${PROJECT_ROOT}`);
+
+  const stylesheetLinks: string[] = [];
+
+  for (const [index, configuredFile] of styleFiles.entries()) {
+    const sourcePath = path.resolve(PROJECT_ROOT, configuredFile);
+    const sourceStat = await fs.stat(sourcePath).catch(() => null);
+
+    if (!sourceStat?.isFile()) {
+      throw new Error(`Configured stylesheet not found: ${configuredFile}`);
+    }
+
+    if (!/\.css$/i.test(sourcePath)) {
+      throw new Error(`Global style entrypoint must be a CSS file: ${configuredFile}`);
+    }
+
+    const relativeName = path.relative(PROJECT_ROOT, sourcePath)
+      .replace(/\.[^.]+$/, "")
+      .split(path.sep)
+      .join("-")
+      .replace(/[^a-zA-Z0-9_-]/g, "-");
+
+    const outputName = `${index}-${relativeName || "global"}.css`;
+
+    const result = await build({
+      entrypoints: [sourcePath],
+      outdir: stylesDir,
+      naming: {
+        entry: outputName,
+        asset: "assets/[name]-[hash].[ext]"
+      },
+      bundle: true,
+      target: "browser",
+      minify: !isDev,
+      sourcemap: isDev ? "external" : false,
+      publicPath: "",
+      loader: {
+        ".png": "file",
+        ".jpg": "file",
+        ".jpeg": "file",
+        ".gif": "file",
+        ".webp": "file",
+        ".svg": "file",
+        ".woff": "file",
+        ".woff2": "file",
+        ".ttf": "file",
+        ".otf": "file",
+        ".eot": "file"
+      }
+    });
+
+    if (!result.success) {
+      const details = result.logs?.map((log: any) => log.message).join("\n");
+      throw new Error(`Failed to build stylesheet ${configuredFile}${details ? `:\n${details}` : ""}`);
+    }
+
+    stylesheetLinks.push(
+      `<link rel="stylesheet" href="./styles/${outputName}">`
+    );
+
+    logger.success(`Built stylesheet: ${configuredFile}`);
+  }
+
+  // buildSPAHtml() consumes htmlInjections and places these links in <head>.
+  htmlInjections.push(...stylesheetLinks);
 }
 
 // --- SINGLE PAGE APPLICATION BUILD ---
@@ -647,22 +735,22 @@ async function buildSPAHtml(isDev = false): Promise<void> {
 async function buildRouteComponents(isDev: boolean): Promise<Record<string, string>> {
   const routeFiles = await findRouteFiles();
   const routeMap: Record<string, string> = {};
-  
+
   if (routeFiles.length === 0) {
     logger.info("No route files found in src/pages or src/routes");
     return routeMap;
   }
-  
+
   // Create routes directory
   const routesDir = path.join(DIST_DIR, "routes");
   await fs.mkdir(routesDir, { recursive: true });
-  
+
   // Build each route component separately
   for (const routeFile of routeFiles) {
     // Determine route path from file structure
     const relativePath = path.relative(PROJECT_ROOT, routeFile);
     let routePath = "/";
-    
+
     // Convert file path to route path
     // Example: src/pages/home/index.tsx -> /home
     // Example: src/pages/about.tsx -> /about
@@ -679,20 +767,20 @@ async function buildRouteComponents(isDev: boolean): Promise<Record<string, stri
         .replace(/\.(tsx|jsx)$/, "")
         .replace(/\/$/, "");
     }
-    
+
     // Handle root route
     if (routePath === "/index") routePath = "/";
-    
+
     // Generate component name from route
-    const componentName = routePath === "/" ? "Home" : 
-      routePath.slice(1).split('/').map(part => 
+    const componentName = routePath === "/" ? "Home" :
+      routePath.slice(1).split('/').map(part =>
         part.charAt(0).toUpperCase() + part.slice(1)
       ).join('');
-    
+
     // Build the component
     const outputFile = `${componentName}.js`;
     const outputPath = path.join(routesDir, outputFile);
-    
+
     await build({
       entrypoints: [routeFile],
       outdir: routesDir,
@@ -706,23 +794,23 @@ async function buildRouteComponents(isDev: boolean): Promise<Record<string, stri
       plugins: [publicAssetPlugin()],
       external: ["vaderjs-native"],
     });
-    
+
     routeMap[routePath] = `./routes/${outputFile}`;
   }
-  
+
   return routeMap;
 }
 
- 
+
 
 async function buildAppEntry(isDev: boolean): Promise<void> {
   const appFile = findAppFile();
-  
+
   if (!appFile) {
     logger.error("No App.tsx or App.jsx found in project root!");
     throw new Error("Missing App.tsx/App.jsx in project root");
   }
-  
+
   // Build the App component
   await build({
     entrypoints: [appFile],
@@ -740,36 +828,36 @@ async function buildAppEntry(isDev: boolean): Promise<void> {
 }
 
 async function buildMainRuntime(isDev: boolean): Promise<void> {
-  
+
 }
 
 async function buildSPA(isDev: boolean): Promise<void> {
   logger.step("Building SPA");
-  
+
   // 1. Generate single HTML file
   await buildSPAHtml(isDev);
-  
+
   // 2. Build route components separately
   const routeMap = await buildRouteComponents(isDev);
-   
-  
+
+
   // 4. Build App component
   await buildAppEntry(isDev);
-  
+
   // 5. Build main runtime that ties everything together
   await buildMainRuntime(isDev);
 }
 
 async function buildMPA(isDev: boolean): Promise<void> {
   logger.step("Building MPA (Single page with all routes bundled)");
-  
+
   const appFile = findAppFile();
-  
+
   if (!appFile) {
     logger.warn("No App.tsx or App.jsx found for MPA mode.");
     return;
   }
-  
+
   // For MPA, just bundle everything together
   await buildSPAHtml(isDev);
 
@@ -819,12 +907,12 @@ async function buildMPA(isDev: boolean): Promise<void> {
 
 async function buildAppEntrypoints(isDev = false): Promise<void> {
   const appFile = findAppFile();
-  
+
   if (!appFile) {
     logger.warn("No App.tsx or App.jsx found in project root.");
     return;
   }
-  
+
   if (config.build_type === "spa") {
     await buildSPA(isDev);
   } else {
@@ -839,9 +927,9 @@ export async function buildAll(isDev = false): Promise<void> {
   htmlInjections = [];
   logger.info(`Starting VaderJS ${isDev ? 'development' : 'production'} build...`);
   const totalTime = performance.now();
-  
+
   await runPluginHook("onBuildStart");
-  
+
   // Clean dist directory only if not in dev mode or if it doesn't exist
   if (!isDev || !fsSync.existsSync(DIST_DIR)) {
     await fs.rm(DIST_DIR, { recursive: true, force: true });
@@ -854,25 +942,26 @@ export async function buildAll(isDev = false): Promise<void> {
       await fs.mkdir(DIST_DIR, { recursive: true });
     }
   }
-  
+
   // Run build steps in optimal order with parallelization where possible
   const buildSteps = [
     ...(config.build_type === "spa"
       ? [
-          { name: "Building VaderJS Core", fn: buildVaderCore },
-          { name: "Building App Source (/src)", fn: buildSrc },
-        ]
+        { name: "Building VaderJS Core", fn: buildVaderCore },
+        { name: "Building App Source (/src)", fn: buildSrc },
+      ]
       : []),
     { name: "Copying Public Assets", fn: copyPublicAssets },
+    { name: "Building Global Styles", fn: () => buildStyles(isDev) },
     { name: "Building App Entrypoints", fn: () => buildAppEntrypoints(isDev) },
   ];
-  
+
   for (const step of buildSteps) {
     await timedStep(step.name, step.fn);
   }
-  
+
   await runPluginHook("onBuildFinish");
-  
+
   // Cache cleanup for old entries
   if (buildCache.size > 1000) {
     const keys = Array.from(buildCache.keys()).slice(0, 500);
@@ -880,7 +969,7 @@ export async function buildAll(isDev = false): Promise<void> {
       buildCache.delete(key);
     }
   }
-  
+
   const duration = (performance.now() - totalTime).toFixed(2);
   logger.success(`Build completed in ${duration}ms. Output in ${DIST_DIR}`);
 }
@@ -906,14 +995,14 @@ async function main(): Promise<void> {
    |  | /   / /_/ / \\____// /___  /   |  
    |____/____/_____/     /_____/ |_| |_|
   ${colors.reset}`);
-  
+
   const command = process.argv[2];
   const arg = process.argv[3];
-  
+
   // Set global flags
   globalThis.isDev = command?.includes('dev') || false;
   globalThis.isBuildingForWindows = command?.includes('windows') || false;
-  
+
   // Commands that don't require config
   if (command === "init") {
     await initProject(arg);
@@ -923,7 +1012,7 @@ async function main(): Promise<void> {
   // Load config for runtime commands
   config = await loadConfig();
   config.port = config.port || 3000;
-  
+
   // Command router
   const commandHandlers: Record<string, () => Promise<void>> = {
     'add': async () => {
@@ -971,7 +1060,7 @@ async function main(): Promise<void> {
       await buildAll(true);
       const devBinary = await linuxBuild(true);
       await runDevServer({ build: false });
-      openLinuxApp(devBinary);
+      openLinuxApp(devBinary, config.server.port || 3000);
     },
     'linux:build': async () => {
       await buildAll(false);
@@ -986,7 +1075,7 @@ async function main(): Promise<void> {
       await runProdServer();
     }
   };
-  
+
   if (command && command in commandHandlers) {
     await commandHandlers[command]();
   } else {

@@ -1,6 +1,6 @@
 {
     "name": "vaderjs-native",
-    "version": "1.1.0",
+    "version": "1.1.2",
     "binaryVersion": "1.0.27-dev.3.1",
     "description": "Build Native Applications using Vaderjs framework.",
     "bin": {
@@ -15,6 +15,7 @@
         "vaderjs-types": "latest",
         "extract-zip": "latest",
         "esbuild": "latest",
-        "fs-extra": "latest"
+        "fs-extra": "latest",
+        "postcss": "latest"
     }
 }
