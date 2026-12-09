@@ -1,19 +1,30 @@
+
 import fs from "fs/promises";
 import fsSync from "fs";
 import path from "path";
+
 import { logger } from "../logger";
 import {
   getBinariesCacheDir,
   getManifestPath,
   getVaderCacheDir,
 } from "../cache";
+
 import {
   fetchBinary as fetchPlatformTemplate,
   fetchLatestRelease,
   fetchAllReleases,
+  fetchCommitsBetween,
+  getCommitCompareUrl,
+  fetchLatestNpmPackage,
+  fetchNpmCommitsBetween,
+  getNpmCommitCompareUrl,
   type RemoteRelease,
+  type RemoteNpmPackage,
 } from "./fetch";
+
 import { confirm, confirmWithLink, formatAge } from "./prompt";
+
 import {
   readVaderLock,
   writeVaderLock,
@@ -27,10 +38,15 @@ const NPM_PACKAGE = "vaderjs-native";
 export type BuildTarget = "windows" | "linux" | "android";
 
 export interface LocalBinaryManifest {
-  binaries: Partial<Record<BuildTarget, {
-    version: string;
-    path: string;
-  }>>;
+  binaries: Partial<
+    Record<
+      BuildTarget,
+      {
+        version: string;
+        path: string;
+      }
+    >
+  >;
 }
 
 export interface EnsuredBinary {
@@ -62,53 +78,67 @@ export type BinaryStatus =
 
 async function readLocalBinaryManifest(): Promise<LocalBinaryManifest> {
   try {
-    const data = JSON.parse(await fs.readFile(getManifestPath(), "utf8"));
+    const data = JSON.parse(
+      await fs.readFile(getManifestPath(), "utf8")
+    );
 
-    // Backward compatibility with the old single-binary manifest
+    // Migrate the old single-platform manifest.
     if (data.version && data.path) {
       const platform = path.basename(data.path) as BuildTarget;
 
-      return {
-        binaries: {
-          [platform]: {
-            version: data.version,
-            path: data.path,
+      if (
+        platform === "windows" ||
+        platform === "linux" ||
+        platform === "android"
+      ) {
+        return {
+          binaries: {
+            [platform]: {
+              version: data.version,
+              path: data.path,
+            },
           },
-        },
-      };
+        };
+      }
+
+      return { binaries: {} };
     }
 
-    return data;
+    return {
+      binaries: data.binaries ?? {},
+    };
   } catch {
     return { binaries: {} };
   }
 }
 
- 
-
 async function writeLocalBinaryManifest(
   manifest: LocalBinaryManifest
 ): Promise<void> {
   await fs.mkdir(getVaderCacheDir(), { recursive: true });
+
   await fs.writeFile(
     getManifestPath(),
-    JSON.stringify(manifest, null, 2)
+    JSON.stringify(manifest, null, 2) + "\n"
   );
 }
 
-function manifestPlatform(m: LocalBinaryManifest): string {  
-  return path.basename(m.path);
-}
+// ─── installation ────────────────────────────────────────────────────────────
 
-// ─── install ─────────────────────────────────────────────────────────────────
-
- export async function installBinary(
+export async function installBinary(
   version: string,
   platform: BuildTarget
 ): Promise<string> {
-  const versionDir = path.join(getBinariesCacheDir(), version, platform);
+  const versionDir = path.join(
+    getBinariesCacheDir(),
+    version,
+    platform
+  );
 
-  await fs.rm(versionDir, { recursive: true, force: true }).catch(() => {});
+  await fs.rm(versionDir, {
+    recursive: true,
+    force: true,
+  }).catch(() => {});
 
   const dir = await fetchPlatformTemplate(platform, version);
 
@@ -126,20 +156,190 @@ function manifestPlatform(m: LocalBinaryManifest): string {
   return dir;
 }
 
+// ─── version comparison ──────────────────────────────────────────────────────
+
+function compareSemverLoose(a: string, b: string): number {
+  const split = (value: string) => {
+    const [core, pre] = value.replace(/^v/, "").split("-");
+
+    return {
+      core: core.split(".").map((part) => Number(part) || 0),
+      pre: pre ?? "",
+    };
+  };
+
+  const A = split(a);
+  const B = split(b);
+
+  for (let i = 0; i < 3; i++) {
+    const av = A.core[i] ?? 0;
+    const bv = B.core[i] ?? 0;
+
+    if (av !== bv) {
+      return av - bv;
+    }
+  }
+
+  if (A.pre === B.pre) return 0;
+  if (!A.pre) return 1;
+  if (!B.pre) return -1;
+
+  return A.pre.localeCompare(B.pre);
+}
+
+// ─── update notifications ────────────────────────────────────────────────────
+
+async function notifyBinaryUpdate(
+  platform: BuildTarget,
+  current: string | null,
+  release: RemoteRelease
+): Promise<void> {
+  logger.info("");
+  logger.info("════════════════════════════════════════");
+  logger.info(`VaderJS binary update: ${platform}`);
+  logger.info(
+    current
+      ? `Installed: ${current} → Available: ${release.tag}`
+      : `Available version: ${release.tag}`
+  );
+
+  if (release.publishedAt) {
+    logger.info(`Published: ${formatAge(release.publishedAt)}`);
+  }
+
+  logger.info("");
+  logger.info("What's changed:");
+
+  if (current) {
+    try {
+      const commits = await fetchCommitsBetween(
+        current,
+        release.tag
+      );
+
+      if (commits.length) {
+        for (const commit of commits.slice(0, 10)) {
+          logger.info(`  • ${commit.message}`);
+          logger.info(`    ${commit.htmlUrl}`);
+        }
+
+        if (commits.length > 10) {
+          logger.info(
+            `  ... and ${commits.length - 10} more commits`
+          );
+        }
+      } else {
+        logger.info("No individual commits found.");
+      }
+    } catch (error) {
+      logger.warn(
+        `Could not retrieve binary commits: ${String(error)}`
+      );
+    }
+
+    logger.info(
+      `Compare: ${getCommitCompareUrl(current, release.tag)}`
+    );
+  } else if (release.body) {
+    logger.info(release.body);
+  }
+
+  if (release.htmlUrl) {
+    logger.info(`Release notes: ${release.htmlUrl}`);
+  }
+
+  logger.info("════════════════════════════════════════");
+  logger.info("");
+}
+
+async function notifyNpmUpdate(
+  current: string,
+  latest: RemoteNpmPackage
+): Promise<void> {
+  logger.info("");
+  logger.info("════════════════════════════════════════");
+  logger.info(`${NPM_PACKAGE} update available`);
+  logger.info(`Installed: ${current}`);
+  logger.info(`Available: ${latest.version}`);
+  logger.info("");
+  logger.info("What's changed:");
+
+  try {
+    const commits = await fetchNpmCommitsBetween(
+      latest.repositoryUrl,
+      current,
+      latest.version
+    );
+
+    if (commits.length) {
+      for (const commit of commits.slice(0, 10)) {
+        logger.info(`  • ${commit.message}`);
+        logger.info(`    ${commit.htmlUrl}`);
+      }
+
+      if (commits.length > 10) {
+        logger.info(
+          `  ... and ${commits.length - 10} more commits`
+        );
+      }
+    } else {
+      logger.info(
+        "No GitHub commit history available for this version range."
+      );
+    }
+  } catch (error) {
+    logger.warn(
+      `Could not retrieve npm package commits: ${String(error)}`
+    );
+  }
+
+  const compareUrl = getNpmCommitCompareUrl(
+    latest.repositoryUrl,
+    current,
+    latest.version
+  );
+
+  if (compareUrl) {
+    logger.info(`Compare: ${compareUrl}`);
+  }
+
+  logger.info(`npm package: ${latest.packageUrl}`);
+
+  logger.info("════════════════════════════════════════");
+  logger.info("");
+}
+
+async function notifyFirstBinaryInstall(
+  platform: BuildTarget,
+  release: RemoteRelease
+): Promise<void> {
+  logger.info("");
+  logger.info(`Latest ${platform} binary: ${release.tag}`);
+
+  if (release.body) {
+    logger.info(release.body);
+  }
+
+  if (release.htmlUrl) {
+    logger.info(`Release notes: ${release.htmlUrl}`);
+  }
+}
+
 // ─── status ──────────────────────────────────────────────────────────────────
 
 export async function checkBinaryStatus(
   projectRoot: string,
   platform: BuildTarget
 ): Promise<BinaryStatus> {
-  const installed = await readLocalBinaryManifest(); 
+  const installed = await readLocalBinaryManifest();
   const pin = await readPinnedVersion(projectRoot);
-  const lock = await readVaderLock(projectRoot); 
-  const installedForThisPlatform = installed.binaries[platform] ?? null;
+  const lock = await readVaderLock(projectRoot);
+
+  const installedForThisPlatform =
+    installed.binaries[platform] ?? null;
+
   const lockedVersion =
-    lock && lock.binaries && lock.binaries[platform]
-      ? lock.binaries[platform]!.version
-      : undefined;
+    lock?.binaries?.[platform]?.version ?? undefined;
 
   let target: string;
   let source: "pin" | "lock" | "latest";
@@ -152,26 +352,34 @@ export async function checkBinaryStatus(
     source = "lock";
   } else {
     try {
-      target = (await fetchLatestRelease({ includePrerelease: true })).tag;
-    } catch (e) {
+      target = (
+        await fetchLatestRelease({
+          includePrerelease: true,
+        })
+      ).tag;
+    } catch (error) {
       if (
         installedForThisPlatform &&
         fsSync.existsSync(installedForThisPlatform.path)
       ) {
         logger.warn(
-          `Could not check for updates: ${String(e)}; using local ${installedForThisPlatform.version}`
+          `Could not check for updates: ${String(error)}; ` +
+            `using local ${installedForThisPlatform.version}`
         );
+
         return {
           state: "ready",
           version: installedForThisPlatform.version,
           path: installedForThisPlatform.path,
-          source: "lock",
+          source: "latest",
         };
       }
+
       throw new Error(
-        `No local binary and remote is unreachable: ${String(e)}`
+        `No local binary and remote is unreachable: ${String(error)}`
       );
     }
+
     source = "latest";
   }
 
@@ -187,6 +395,7 @@ export async function checkBinaryStatus(
       source,
     };
   }
+
   if (installedForThisPlatform) {
     return {
       state: "stale",
@@ -195,7 +404,12 @@ export async function checkBinaryStatus(
       source,
     };
   }
-  return { state: "missing", targetVersion: target, source };
+
+  return {
+    state: "missing",
+    targetVersion: target,
+    source,
+  };
 }
 
 // ─── ensure ──────────────────────────────────────────────────────────────────
@@ -205,18 +419,48 @@ export async function ensureBinary(
   platform: BuildTarget,
   opts: { auto?: boolean } = {}
 ): Promise<EnsuredBinary> {
-  const status = await checkBinaryStatus(projectRoot, platform); 
+  const status = await checkBinaryStatus(projectRoot, platform);
+
   switch (status.state) {
     case "ready": {
       const lock = await readVaderLock(projectRoot);
-      const lockedVersion = lock?.binaries?.[platform]?.version ?? undefined;
+      const lockedVersion =
+        lock?.binaries?.[platform]?.version ?? undefined;
+
       if (lockedVersion !== status.version) {
-        await writeVaderLock(projectRoot, status.version, platform);
+        await writeVaderLock(
+          projectRoot,
+          status.version,
+          platform
+        );
       }
+
       if (status.source !== "pin") {
-        await maybeOfferUpdate(projectRoot, platform, status.version, opts.auto);
+        await maybeOfferUpdate(
+          projectRoot,
+          platform,
+          status.version,
+          opts.auto
+        );
       }
-      return { path: status.path, version: status.version, platform };
+
+      // maybeOfferUpdate may have installed a newer version.
+      const refreshed = await readLocalBinaryManifest();
+      const current = refreshed.binaries[platform];
+
+      if (current && fsSync.existsSync(current.path)) {
+        return {
+          path: current.path,
+          version: current.version,
+          platform,
+        };
+      }
+
+      return {
+        path: status.path,
+        version: status.version,
+        platform,
+      };
     }
 
     case "stale": {
@@ -224,31 +468,108 @@ export async function ensureBinary(
         logger.info(
           `Project pins binary ${status.targetVersion} for ${platform}; installing...`
         );
-        const p = await installBinary(status.targetVersion, platform);
-        await writeVaderLock(projectRoot, status.targetVersion, platform);
-        return { path: p, version: status.targetVersion, platform };
+
+        const p = await installBinary(
+          status.targetVersion,
+          platform
+        );
+
+        await writeVaderLock(
+          projectRoot,
+          status.targetVersion,
+          platform
+        );
+
+        return {
+          path: p,
+          version: status.targetVersion,
+          platform,
+        };
       }
 
       if (status.source === "lock") {
-        const newer = await maybeRemoteNewerThan(status.targetVersion);
-        if (newer && !opts.auto) {
-          const yes = await confirm(
-            `Binary ${newer} is available (project locked at ${status.targetVersion} for ${platform}). Update?`
+        const newer = await maybeRemoteNewerThan(
+          status.targetVersion
+        );
+
+        if (newer) {
+          await notifyBinaryUpdate(
+            platform,
+            status.localVersion,
+            newer
           );
-          if (yes) {
-            const p = await installBinary(newer, platform);
-            await writeVaderLock(projectRoot, newer, platform);
-            return { path: p, version: newer, platform };
+
+          if (!opts.auto) {
+            const yes = await confirm(
+              `Update ${platform} binary to ${newer.tag}?`
+            );
+
+            if (yes) {
+              const p = await installBinary(
+                newer.tag,
+                platform
+              );
+
+              await writeVaderLock(
+                projectRoot,
+                newer.tag,
+                platform
+              );
+
+              return {
+                path: p,
+                version: newer.tag,
+                platform,
+              };
+            }
           }
         }
-        const p = await installBinary(status.targetVersion, platform);
-        await writeVaderLock(projectRoot, status.targetVersion, platform);
-        return { path: p, version: status.targetVersion, platform };
+
+        // Keep the project's locked version unless the user approves.
+        const p = await installBinary(
+          status.targetVersion,
+          platform
+        );
+
+        await writeVaderLock(
+          projectRoot,
+          status.targetVersion,
+          platform
+        );
+
+        return {
+          path: p,
+          version: status.targetVersion,
+          platform,
+        };
       }
 
-      const p = await installBinary(status.targetVersion, platform);
-      await writeVaderLock(projectRoot, status.targetVersion, platform);
-      return { path: p, version: status.targetVersion, platform };
+      const release = await fetchLatestRelease({
+        includePrerelease: true,
+      });
+
+      await notifyBinaryUpdate(
+        platform,
+        status.localVersion,
+        release
+      );
+
+      const p = await installBinary(
+        status.targetVersion,
+        platform
+      );
+
+      await writeVaderLock(
+        projectRoot,
+        status.targetVersion,
+        platform
+      );
+
+      return {
+        path: p,
+        version: status.targetVersion,
+        platform,
+      };
     }
 
     case "missing": {
@@ -256,38 +577,100 @@ export async function ensureBinary(
         logger.info(
           `Installing project-pinned binary ${status.targetVersion} for ${platform}...`
         );
-        const p = await installBinary(status.targetVersion, platform);
-        await writeVaderLock(projectRoot, status.targetVersion, platform);
-        return { path: p, version: status.targetVersion, platform };
-      }
-      if (status.source === "lock") {
-        logger.info(
-          `Installing binary ${status.targetVersion} for ${platform} (from vader.lock.json)...`
+
+        const p = await installBinary(
+          status.targetVersion,
+          platform
         );
-        const p = await installBinary(status.targetVersion, platform);
-        await writeVaderLock(projectRoot, status.targetVersion, platform);
-        return { path: p, version: status.targetVersion, platform };
+
+        await writeVaderLock(
+          projectRoot,
+          status.targetVersion,
+          platform
+        );
+
+        return {
+          path: p,
+          version: status.targetVersion,
+          platform,
+        };
       }
+
+      if (status.source === "lock") {
+        const newer = await maybeRemoteNewerThan(
+          status.targetVersion
+        );
+
+        if (newer) {
+          await notifyBinaryUpdate(
+            platform,
+            status.targetVersion,
+            newer
+          );
+        }
+
+        logger.info(
+          `Installing binary ${status.targetVersion} for ${platform} from vader.lock.json...`
+        );
+
+        const p = await installBinary(
+          status.targetVersion,
+          platform
+        );
+
+        await writeVaderLock(
+          projectRoot,
+          status.targetVersion,
+          platform
+        );
+
+        return {
+          path: p,
+          version: status.targetVersion,
+          platform,
+        };
+      }
+
+      const release = await fetchLatestRelease({
+        includePrerelease: true,
+      });
+
+      await notifyFirstBinaryInstall(platform, release);
 
       const yes =
         opts.auto ||
         (await confirm(
           `No ${platform} binary installed. Download ${status.targetVersion} now?`
         ));
+
       if (!yes) {
         throw new Error(
-          `${platform} binary is required but not installed. Run \`vader update\` to install it.`
+          `${platform} binary is required but not installed. ` +
+            "Run `vader update` to install it."
         );
       }
-      const p = await installBinary(status.targetVersion, platform);
-      console.log(p)
-      await writeVaderLock(projectRoot, status.targetVersion, platform);
-      return { path: p, version: status.targetVersion, platform };
+
+      const p = await installBinary(
+        status.targetVersion,
+        platform
+      );
+
+      await writeVaderLock(
+        projectRoot,
+        status.targetVersion,
+        platform
+      );
+
+      return {
+        path: p,
+        version: status.targetVersion,
+        platform,
+      };
     }
   }
 }
 
-// ─── helpers ─────────────────────────────────────────────────────────────────
+// ─── update helpers ──────────────────────────────────────────────────────────
 
 async function maybeOfferUpdate(
   projectRoot: string,
@@ -296,20 +679,23 @@ async function maybeOfferUpdate(
   auto: boolean | undefined
 ): Promise<void> {
   let latest: RemoteRelease;
+
   try {
-    latest = await fetchLatestRelease({ includePrerelease: true });
-  } catch (e) {
-    logger.warn(`Could not check for binary updates: ${String(e)}`);
+    latest = await fetchLatestRelease({
+      includePrerelease: true,
+    });
+  } catch (error) {
+    logger.warn(
+      `Could not check for binary updates: ${String(error)}`
+    );
     return;
   }
-  if (latest.tag === current) return;
-  if (compareSemverLoose(latest.tag, current) <= 0) return;
 
-  logger.info(
-    `Binary update available for ${platform}: ${current} → ${latest.tag}` +
-      (latest.publishedAt ? `  (${formatAge(latest.publishedAt)})` : "")
-  );
-  if (latest.htmlUrl) logger.info(`  Release notes: ${latest.htmlUrl}`);
+  if (compareSemverLoose(latest.tag, current) <= 0) {
+    return;
+  }
+
+  await notifyBinaryUpdate(platform, current, latest);
 
   const yes =
     auto ||
@@ -317,40 +703,41 @@ async function maybeOfferUpdate(
       `Update ${platform} binary to ${latest.tag}?`,
       latest.htmlUrl
     ));
+
   if (!yes) {
     logger.info(`Using existing ${platform} binary ${current}`);
     return;
   }
 
   await installBinary(latest.tag, platform);
-  await writeVaderLock(projectRoot, latest.tag, platform);
+
+  await writeVaderLock(
+    projectRoot,
+    latest.tag,
+    platform
+  );
+
+  logger.success(`${platform} binary updated to ${latest.tag}`);
 }
 
-async function maybeRemoteNewerThan(current: string): Promise<string | null> {
+async function maybeRemoteNewerThan(
+  current: string
+): Promise<RemoteRelease | null> {
   try {
-    const latest = await fetchLatestRelease({ includePrerelease: true });
-    return compareSemverLoose(latest.tag, current) > 0 ? latest.tag : null;
-  } catch {
+    const latest = await fetchLatestRelease({
+      includePrerelease: true,
+    });
+
+    return compareSemverLoose(latest.tag, current) > 0
+      ? latest
+      : null;
+  } catch (error) {
+    logger.warn(
+      `Could not check for newer binary releases: ${String(error)}`
+    );
+
     return null;
   }
-}
-
-function compareSemverLoose(a: string, b: string): number {
-  const split = (s: string) => {
-    const [core, pre] = s.replace(/^v/, "").split("-");
-    return { core: core.split(".").map((n) => Number(n) || 0), pre: pre ?? "" };
-  };
-  const A = split(a);
-  const B = split(b);
-  for (let i = 0; i < 3; i++) {
-    const av = A.core[i] ?? 0;
-    const bv = B.core[i] ?? 0;
-    if (av !== bv) return av - bv;
-  }
-  if (A.pre === B.pre) return 0;
-  if (!A.pre) return 1;
-  if (!B.pre) return -1;
-  return A.pre.localeCompare(B.pre);
 }
 
 // ─── update command ──────────────────────────────────────────────────────────
@@ -364,28 +751,39 @@ export async function runUpdate(
 ): Promise<void> {
   if (unpin) {
     await unpinBinaryVersion(projectRoot);
+
     logger.info(
       "Binary is now floating to latest. Re-run `vader update` to fetch."
     );
+
     return;
   }
 
   if (platforms.length === 0) {
-    logger.warn("No target platforms given to update. Nothing to do.");
+    logger.warn(
+      "No target platforms given to update. Nothing to do."
+    );
+
     return;
   }
 
   logger.step("Checking for updates");
 
-  // ─── 1. npm ────────────────────────────────────────────────────────────
+  // 1. Update the npm package.
   await updateNpmPackage(projectRoot, apply);
 
-  // ─── 2. Binaries, one per platform ────────────────────────────────────
+  // 2. Update platform binaries.
   let remote: RemoteRelease;
+
   try {
-    remote = await fetchLatestRelease({ includePrerelease: true, force: true });
-  } catch (e) {
-    logger.error(`Binary update check failed: ${String(e)}`);
+    remote = await fetchLatestRelease({
+      includePrerelease: true,
+      force: true,
+    });
+  } catch (error) {
+    logger.error(
+      `Binary update check failed: ${String(error)}`
+    );
     return;
   }
 
@@ -393,66 +791,155 @@ export async function runUpdate(
   const lock = await readVaderLock(projectRoot);
 
   if (pinVersion) {
-    await handlePinnedUpdate(projectRoot, remote, pinVersion, platforms, apply);
+    await handlePinnedUpdate(
+      projectRoot,
+      remote,
+      pinVersion,
+      platforms,
+      apply
+    );
+
     return;
   }
 
   for (const platform of platforms) {
     try {
-      await updateOnePlatform(projectRoot, remote, platform, lock, apply, pin);
-    } catch (e) {
-      logger.error(`Failed to update ${platform} binary: ${String(e)}`);
+      await updateOnePlatform(
+        projectRoot,
+        remote,
+        platform,
+        lock,
+        apply,
+        pin
+      );
+    } catch (error) {
+      logger.error(
+        `Failed to update ${platform} binary: ${String(error)}`
+      );
     }
   }
+}
+
+// ─── npm package update ───────────────────────────────────────────────────────
+
+async function getInstalledNpmVersion(
+  projectRoot: string
+): Promise<string | undefined> {
+  try {
+    const installedPackage = JSON.parse(
+      await fs.readFile(
+        path.join(
+          projectRoot,
+          "node_modules",
+          NPM_PACKAGE,
+          "package.json"
+        ),
+        "utf8"
+      )
+    );
+
+    if (installedPackage.version) {
+      return String(installedPackage.version);
+    }
+  } catch {
+    // Fall back to the package.json dependency declaration.
+  }
+
+  try {
+    const packageJson = JSON.parse(
+      await fs.readFile(
+        path.join(projectRoot, "package.json"),
+        "utf8"
+      )
+    );
+
+    const declared =
+      packageJson?.dependencies?.[NPM_PACKAGE] ??
+      packageJson?.devDependencies?.[NPM_PACKAGE];
+
+    if (declared) {
+      return String(declared).replace(/^[^0-9]*/, "");
+    }
+  } catch {
+    // No package.json or dependency declaration.
+  }
+
+  return undefined;
 }
 
 async function updateNpmPackage(
   projectRoot: string,
   apply: boolean
 ): Promise<void> {
-  let installedNpm: string | undefined;
+  let latest: RemoteNpmPackage;
+
   try {
-    const pkg = JSON.parse(
-      await fs.readFile(path.join(projectRoot, "package.json"), "utf8")
-    );
-    installedNpm =
-      pkg?.dependencies?.[NPM_PACKAGE] ?? pkg?.devDependencies?.[NPM_PACKAGE];
-  } catch {}
-
-  let latestNpm: string | undefined;
-  try {
-    const meta = await (
-      await fetch(`https://registry.npmjs.org/${NPM_PACKAGE}/latest`)
-    ).json();
-    latestNpm = meta.version as string;
-  } catch (e) {
-    logger.warn(`Could not check npm registry: ${String(e)}`);
-  }
-
-  if (!latestNpm) return;
-
-  if (!installedNpm || installedNpm === latestNpm) {
-    logger.success(
-      `${NPM_PACKAGE} is up to date (${installedNpm ?? "not installed"})`
+    latest = await fetchLatestNpmPackage();
+  } catch (error) {
+    logger.warn(
+      `Could not check npm registry: ${String(error)}`
     );
     return;
   }
 
-  logger.info(`${NPM_PACKAGE}: ${installedNpm} → ${latestNpm}`);
-  const doIt =
-    apply || (await confirm(`Update ${NPM_PACKAGE} to ${latestNpm} now?`));
-  if (!doIt) return;
+  const installed = await getInstalledNpmVersion(projectRoot);
 
-  logger.info(`Running bun add ${NPM_PACKAGE}@${latestNpm} ...`);
-  const p = Bun.spawn(["bun", "add", `${NPM_PACKAGE}@${latestNpm}`], {
-    cwd: projectRoot,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  const code = await p.exited;
-  if (code !== 0) logger.error(`${NPM_PACKAGE} update failed (exit ${code})`);
-  else logger.success(`${NPM_PACKAGE} updated to ${latestNpm}`);
+  if (!installed) {
+    logger.info(
+      `${NPM_PACKAGE} is not installed in this project.`
+    );
+    return;
+  }
+
+  if (compareSemverLoose(latest.version, installed) <= 0) {
+    logger.success(
+      `${NPM_PACKAGE} is up to date (${installed})`
+    );
+    return;
+  }
+
+  await notifyNpmUpdate(installed, latest);
+
+  const yes =
+    apply ||
+    (await confirm(
+      `Update ${NPM_PACKAGE} from ${installed} to ${latest.version}?`
+    ));
+
+  if (!yes) {
+    logger.info(
+      `Keeping ${NPM_PACKAGE} ${installed}.`
+    );
+    return;
+  }
+
+  logger.info(
+    `Running bun add ${NPM_PACKAGE}@${latest.version}...`
+  );
+
+  const process = Bun.spawn(
+    ["bun", "add", `${NPM_PACKAGE}@${latest.version}`],
+    {
+      cwd: projectRoot,
+      stdout: "inherit",
+      stderr: "inherit",
+    }
+  );
+
+  const code = await process.exited;
+
+  if (code !== 0) {
+    logger.error(
+      `${NPM_PACKAGE} update failed (exit ${code})`
+    );
+  } else {
+    logger.success(
+      `${NPM_PACKAGE} updated to ${latest.version}`
+    );
+  }
 }
+
+// ─── pinned updates ──────────────────────────────────────────────────────────
 
 async function handlePinnedUpdate(
   projectRoot: string,
@@ -464,36 +951,51 @@ async function handlePinnedUpdate(
   if (pinVersion !== remote.tag) {
     logger.info(
       `Project pins binary ${pinVersion}. Latest is ${remote.tag}. ` +
-        `Use \`vader update --unpin\` to float, or \`vader update --pin\` to change the pin.`
+        "Use `vader update --unpin` to float, or `vader update --pin` to change the pin."
     );
   } else {
-    logger.info(`Project pins binary ${pinVersion} (matches latest).`);
+    logger.info(
+      `Project pins binary ${pinVersion} (matches latest).`
+    );
   }
 
   for (const platform of platforms) {
     const installed = await readLocalBinaryManifest();
+
     const installedForThis =
-      installed && manifestPlatform(installed) === platform ? installed : null;
+      installed.binaries[platform] ?? null;
 
     if (
       installedForThis?.version === pinVersion &&
       fsSync.existsSync(installedForThis.path)
     ) {
-      logger.success(`${platform} binary already at ${pinVersion}`);
+      logger.success(
+        `${platform} binary already at ${pinVersion}`
+      );
     } else {
-      const doIt =
+      const yes =
         apply ||
-        (await confirm(`Install pinned ${platform} binary ${pinVersion}?`));
-      if (!doIt) {
+        (await confirm(
+          `Install pinned ${platform} binary ${pinVersion}?`
+        ));
+
+      if (!yes) {
         logger.info(`Skipped ${platform}.`);
         continue;
       }
+
       await installBinary(pinVersion, platform);
     }
 
-    await writeVaderLock(projectRoot, pinVersion, platform);
+    await writeVaderLock(
+      projectRoot,
+      pinVersion,
+      platform
+    );
   }
 }
+
+// ─── individual platform update ──────────────────────────────────────────────
 
 async function updateOnePlatform(
   projectRoot: string,
@@ -504,31 +1006,58 @@ async function updateOnePlatform(
   pin: boolean
 ): Promise<void> {
   const installed = await readLocalBinaryManifest();
-  const installedForThis =
-    installed && manifestPlatform(installed) === platform ? installed : null;
 
-  const currentVersion = installedForThis?.version ?? null;
-  const lockedVersion = lock?.binaries?.[platform]?.version ?? null;
+  const installedForThis =
+    installed.binaries[platform] ?? null;
+
+  const currentVersion =
+    installedForThis?.version ?? null;
+
+  const lockedVersion =
+    lock?.binaries?.[platform]?.version ?? null;
 
   if (
     currentVersion === remote.tag &&
     installedForThis &&
     fsSync.existsSync(installedForThis.path)
   ) {
-    logger.success(`${platform} binary already at ${remote.tag}`);
-    await writeVaderLock(projectRoot, remote.tag, platform);
+    logger.success(
+      `${platform} binary already at ${remote.tag}`
+    );
+
+    await writeVaderLock(
+      projectRoot,
+      remote.tag,
+      platform
+    );
+
     if (pin) {
-      await pinBinaryVersion(projectRoot, remote.tag, () => fetchAllReleases());
+      await pinBinaryVersion(
+        projectRoot,
+        remote.tag,
+        () => fetchAllReleases({
+          includePrerelease: true,
+        })
+      );
     }
+
     return;
   }
 
-  const from = currentVersion ?? lockedVersion ?? "none";
-  logger.info(
-    `${platform} binary: ${from} → ${remote.tag}` +
-      (remote.publishedAt ? `  (${formatAge(remote.publishedAt)})` : "")
+  const from = currentVersion ?? lockedVersion;
+
+  await notifyBinaryUpdate(
+    platform,
+    from,
+    remote
   );
-  if (remote.htmlUrl) logger.info(`  Release notes: ${remote.htmlUrl}`);
+
+  logger.info(
+    `${platform} binary: ${from ?? "none"} → ${remote.tag}` +
+      (remote.publishedAt
+        ? ` (${formatAge(remote.publishedAt)})`
+        : "")
+  );
 
   const doBinary =
     apply ||
@@ -536,14 +1065,33 @@ async function updateOnePlatform(
       `Download and install ${platform} binary ${remote.tag}?`,
       remote.htmlUrl
     ));
+
   if (!doBinary) {
-    logger.info(`Skipped ${platform}. Run \`vader update\` again to install.`);
+    logger.info(
+      `Skipped ${platform}. Run \`vader update\` again to install.`
+    );
     return;
   }
 
   if (pin) {
-    await pinBinaryVersion(projectRoot, remote.tag, () => fetchAllReleases());
+    await pinBinaryVersion(
+      projectRoot,
+      remote.tag,
+      () => fetchAllReleases({
+        includePrerelease: true,
+      })
+    );
   }
+
   await installBinary(remote.tag, platform);
-  await writeVaderLock(projectRoot, remote.tag, platform);
+
+  await writeVaderLock(
+    projectRoot,
+    remote.tag,
+    platform
+  );
+
+  logger.success(
+    `${platform} binary updated to ${remote.tag}`
+  );
 }
