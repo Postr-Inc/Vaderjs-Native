@@ -54,3 +54,38 @@ export async function fetchBinary(
   logger.success(`✅ ${platform} binaries ready`);
   return platformDir;
 }
+
+export async function fetchAllReleases(): Promise<RemoteRelease[]> {
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "vaderjs-native",
+  };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+
+  const res = await fetch(
+    `https://api.github.com/repos/Postr-Inc/Vaderjs-Native-Binaries/releases?per_page=100`,
+    { headers }
+  );
+  if (!res.ok) throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
+  const releases = (await res.json()) as any[];
+  return releases
+    .filter((r) => !r.draft)
+    .map((r) => ({
+      tag: String(r.tag_name).replace(/^v/, ""),
+      htmlUrl: r.html_url as string,
+      publishedAt: r.published_at as string | undefined,
+      body: (r.body as string | undefined) ?? undefined,
+      assets: (r.assets as any[]).map((a: any) => ({
+        name: a.name,
+        browser_download_url: a.browser_download_url,
+      })),
+    }));
+}
+
+export interface RemoteRelease {
+  tag: string;
+  htmlUrl: string;
+  publishedAt?: string;
+  body?: string;
+  assets: { name: string; browser_download_url: string }[];
+}

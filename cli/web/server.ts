@@ -2,8 +2,7 @@ import path from "path";
 import fsSync from "fs";
 import { serve, FileSystemRouter, glob } from "bun";
 import { logger } from "../logger";
-import { buildAll, loadConfig } from "../../main";
-
+import { buildAll, loadConfig, doBuild } from "../../main";
 const PROJECT_ROOT = path.join(process.cwd());
 const DIST_DIR = path.join(PROJECT_ROOT, "dist");
 
@@ -302,11 +301,7 @@ function cleanupWatchers() {
 export default async function runDevServer(options: { build?: boolean } = {}) {
   const config = await loadConfig();
 
-  // Initial build
-  if (options.build !== false) {
-    console.log('🔨 Building project...');
-    await buildAll(true);
-  }
+  
 
   // Debug build output
   console.log('\n📦 Build output:');
@@ -352,7 +347,7 @@ export default async function runDevServer(options: { build?: boolean } = {}) {
   const debouncedBuild = debounce(async () => {
     try {
       console.log('\n🔄 Changes detected, rebuilding...');
-      await buildAll(true);
+      await doBuild(true)
 
       // Notify all connected WebSocket clients to reload
       console.log(`📢 Notifying ${clients.size} clients to reload`);
