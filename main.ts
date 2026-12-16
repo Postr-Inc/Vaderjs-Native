@@ -20,7 +20,8 @@ import runDevServer, { runProdServer } from "./cli/web/server";
 import type { Config } from "./config";
 import { buildIOS } from "./cli/ios/build";
 import { iosDev } from "./cli/ios/dev";
-import { buildMacOS } from "./cli/mac/build";
+import { buildMacOS } from "vaderjs-native/cli/mac/build";
+import { macDev } from "vaderjs-native/cli/mac/dev";
 
 const PROJECT_ROOT = process.cwd();
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
@@ -213,6 +214,7 @@ console.log(banner + quote);
       openLinuxApp(devBinary, config.server.port || 3000);
     },
     "macos:build": async () => {
+      console.log("Warning!!!!! Macos Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
       const bin = await ensureBinary(PROJECT_ROOT, "macos")
       await doBuild(false, bin)
       const binary = await buildMacOS({
@@ -224,7 +226,12 @@ console.log(banner + quote);
       })
       logger.success(`Mac os Build Completed: ${binary}`)
     },
-    "macos:dev": async () => {},
+    "macos:dev": async () => {
+      console.log("Warning!!!!! Macos Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
+      const bin = await ensureBinary(PROJECT_ROOT, "macos")
+      await doBuild(false, bin)
+      await macDev(bin.path)
+    },
     "ios:build": async () => { 
       console.log("Warning!!!!! IOS Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
       const binary = await ensureBinary(PROJECT_ROOT, "ios");

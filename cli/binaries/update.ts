@@ -39,7 +39,8 @@ export type BuildTarget =
   | "windows"
   | "linux"
   | "android"
-  | "ios";
+  | "ios"
+  | "macos";
   
 export interface LocalBinaryManifest {
   binaries: Partial<
@@ -95,6 +96,7 @@ async function readLocalBinaryManifest(): Promise<LocalBinaryManifest> {
         platform === "linux" ||
         platform === "android" ||
         platform === "ios"
+        || platform === "macos"
       ) {
         return {
           binaries: {

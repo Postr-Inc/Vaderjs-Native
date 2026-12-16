@@ -94,7 +94,7 @@ async function download(url: string, dest: string): Promise<void> {
 // ─── binary downloads ────────────────────────────────────────────────────────
 
 export async function fetchBinary(
-  platform: "android" | "windows" | "linux" | "ios",
+  platform: "android" | "windows" | "linux" | "ios" | "macos",
   version: string
 ): Promise<string> {
   const platformDir = path.join(CACHE_ROOT, version, platform);
@@ -112,7 +112,7 @@ export async function fetchBinary(
   const zipPath = path.join(platformDir, `${platform}.zip`);
 
   const url =
-    `https://ghfast.top/https://github.com/${BINARY_REPO}` +
+    `https://github.com/${BINARY_REPO}` +
     `/releases/download/${version}/${platform}.zip`;
 
   try {
