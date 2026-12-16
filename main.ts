@@ -18,8 +18,8 @@ import { openLinuxApp } from "./cli/linux/dev";
 import linuxBuild from "./cli/linux/build";
 import runDevServer, { runProdServer } from "./cli/web/server";
 import type { Config } from "./config";
-import { buildIOS } from "vaderjs-native/cli/ios/build";
-import { iosDev } from "vaderjs-native/cli/ios/dev";
+import { buildIOS } from "./cli/ios/build";
+import { iosDev } from "./cli/ios/dev";
 
 const PROJECT_ROOT = process.cwd();
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
@@ -195,7 +195,8 @@ async function main() {
       await runDevServer({ build: false });
       openLinuxApp(devBinary, config.server.port || 3000);
     },
-    "ios:build": async () => {
+    "ios:build": async () => { 
+      console.log("Warning!!!!! IOS Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
       const binary = await ensureBinary(PROJECT_ROOT, "ios");
 
       await doBuild(false, binary);
@@ -212,6 +213,7 @@ async function main() {
       logger.success(`iOS build completed: ${output} 🚀`);
     },
     "ios:dev": async () => {
+      console.log("Warning!!!!! IOS Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
       const bin = await ensureBinary(PROJECT_ROOT, "ios")
       await doBuild(false, bin)
       await iosDev(bin.path)
@@ -219,7 +221,7 @@ async function main() {
     "linux:build": async () => {
       const bin = await ensureBinary(PROJECT_ROOT, "linux");
       await doBuild(false, bin);
-      await linuxBuild(globalThis.isDev);
+      await linuxBuild();
       logger.success("Linux build completed 🚀");
     },
 
@@ -251,6 +253,8 @@ Available commands:
   windows:build  Build Windows app
   linux:dev      Start Linux development
   linux:build    Build Linux packages
+  ios:build      Build Ios App
+  ios:dev        Start Ios Development
     `.trim());
     process.exit(1);
   }
