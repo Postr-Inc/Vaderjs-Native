@@ -20,6 +20,7 @@ import runDevServer, { runProdServer } from "./cli/web/server";
 import type { Config } from "./config";
 import { buildIOS } from "./cli/ios/build";
 import { iosDev } from "./cli/ios/dev";
+import { buildMacOS } from "./cli/mac/build";
 
 const PROJECT_ROOT = process.cwd();
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
@@ -94,13 +95,29 @@ async function inferPlatforms(projectRoot: string): Promise<BuildTarget[]> {
 }
 
 async function main() {
-  console.log(`${colors.magenta}
-    __     __  ____   ____   _______  __
-   |  |   /  |/ __ \\ / __ \\ / ____/ |/ /
-   |  |  /   / / / // /_/ // /___   |   /
-   |  | /   / /_/ / \\____// /___  /   |
-   |____/____/_____/     /_____/ |_| |_|
-  ${colors.reset}`);
+  const colors = {
+  red: '\x1b[31m',
+  brightRed: '\x1b[91m',
+  yellow: '\x1b[33m',
+  gray: '\x1b[90m',
+  reset: '\x1b[0m',
+};
+
+const banner = `
+${colors.red}
+ __      __    _    ____  _____ ____  
+ \\ \\    / /   / \\  |  _ \\| ____|  _ \\ 
+  \\ \\  / /   / _ \\ | | | |  _| | |_) |
+   \\ \\/ /   / ___ \\| |_| | |___|  _ < 
+    \\__/   /_/   \\_\\____/|_____|_| \\_\\
+${colors.reset}`;
+
+const quote = `
+${colors.gray}   "I find your lack of faith disturbing."${colors.reset}
+${colors.yellow}                    — Darth Vader${colors.reset}
+`;
+
+console.log(banner + quote);
 
   const command = process.argv[2];
   const arg = process.argv[3];
@@ -195,6 +212,19 @@ async function main() {
       await runDevServer({ build: false });
       openLinuxApp(devBinary, config.server.port || 3000);
     },
+    "macos:build": async () => {
+      const bin = await ensureBinary(PROJECT_ROOT, "macos")
+      await doBuild(false, bin)
+      const binary = await buildMacOS({
+        bin: bin.path,
+        projectRoot: PROJECT_ROOT,
+        distDir:  path.join(PROJECT_ROOT, "dist"), 
+        dev: false,
+        config, 
+      })
+      logger.success(`Mac os Build Completed: ${binary}`)
+    },
+    "macos:dev": async () => {},
     "ios:build": async () => { 
       console.log("Warning!!!!! IOS Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
       const binary = await ensureBinary(PROJECT_ROOT, "ios");
@@ -210,7 +240,7 @@ async function main() {
         config,
       });
 
-      logger.success(`iOS build completed: ${output} 🚀`);
+      logger.success(`iOS build completed: ${output.localPath} 🚀`);
     },
     "ios:dev": async () => {
       console.log("Warning!!!!! IOS Is Highly Experimental if any errors persist make a pr or create an issue thanks!")
@@ -255,6 +285,8 @@ Available commands:
   linux:build    Build Linux packages
   ios:build      Build Ios App
   ios:dev        Start Ios Development
+  macos:dev      Start Mac Development
+  macos:build    Build Mac App
     `.trim());
     process.exit(1);
   }

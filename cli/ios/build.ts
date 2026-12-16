@@ -15,6 +15,40 @@ type IOSConfig = {
         configuration?: "Debug" | "Release";
         destination?: "simulator" | "device";
     };
+
+    /**
+     * Required when production=true.
+     */
+    signing?: {
+        /** Apple Developer Team ID, e.g. "ABCDE12345" */
+        teamId: string;
+
+        /**
+         * "automatic" (recommended): only teamId + App Store Connect API key needed.
+         * "manual": requires p12Path + provisioningProfilePath.
+         */
+        mode?: "automatic" | "manual";
+
+        /** manual mode: local .p12 path */
+        p12Path?: string;
+        /** manual mode: .p12 password */
+        p12Password?: string;
+        /** manual mode: .mobileprovision path */
+        provisioningProfilePath?: string;
+    };
+
+    /**
+     * Optional: upload exported IPA to TestFlight.
+     */
+    testflight?: {
+        upload?: boolean;
+        /** App Store Connect API Key (.p8) local path */
+        apiKeyPath?: string;
+        /** Key ID */
+        apiKeyId?: string;
+        /** Issuer ID */
+        apiIssuerId?: string;
+    };
 };
 
 export type BuildIOSOptions = {
@@ -23,6 +57,13 @@ export type BuildIOSOptions = {
     distDir: string;
     dev?: boolean;
     devServerUrl?: string;
+
+    /**
+     * true  = device Release + code signing + Archive + export IPA (optionally upload to TestFlight)
+     * false = Simulator Debug unsigned .app (default)
+     */
+    production?: boolean;
+
     config: {
         app?: {
             id?: string;
@@ -42,6 +83,15 @@ export type BuildIOSResult = {
     localPath: string;
     remotePath: string;
     bundleId: string;
+
+    /** "ipa" when production=true, "app" when production=false */
+    artifactType: "app" | "ipa";
+
+    /** Only present when production=true */
+    ipaPath?: string;
+
+    /** Whether the IPA was uploaded to TestFlight */
+    uploadedToTestFlight?: boolean;
 };
 
 export function getHostIPv4(): string {
@@ -225,7 +275,6 @@ export function executeRemote(
     });
 }
 
-
 function getSFTP(client: Client): Promise<SFTPWrapper> {
     return new Promise((resolve, reject) => {
         client.sftp((error, sftp) => {
@@ -403,12 +452,97 @@ xcodebuild \\
   build
 `;
 
+const REMOTE_PRODUCTION_BUILD_SCRIPT = `#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$1"
+CONFIGURATION="$2"
+DERIVED_DATA="$3"
+TEAM_ID="$4"
+SIGNING_MODE="$5"
+
+cd "$PROJECT_DIR"
+
+XCODEGEN="$(command -v xcodegen || true)"
+if [ -z "$XCODEGEN" ] && [ -x /opt/homebrew/bin/xcodegen ]; then
+  XCODEGEN=/opt/homebrew/bin/xcodegen
+fi
+if [ -z "$XCODEGEN" ] && [ -x /usr/local/bin/xcodegen ]; then
+  XCODEGEN=/usr/local/bin/xcodegen
+fi
+if [ -z "$XCODEGEN" ]; then
+  echo "XcodeGen not found. Checked PATH, /opt/homebrew/bin, /usr/local/bin." >&2
+  exit 1
+fi
+
+echo "Using XcodeGen: $XCODEGEN"
+"$XCODEGEN" generate
+
+ARCHIVE_PATH="$DERIVED_DATA/Vader.xcarchive"
+EXPORT_PATH="$DERIVED_DATA/ipa"
+
+rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"
+mkdir -p "$EXPORT_PATH"
+
+if [ "$SIGNING_MODE" = "automatic" ]; then
+  xcodebuild archive \\
+    -project Vader.xcodeproj \\
+    -scheme Vader \\
+    -destination 'generic/platform=iOS' \\
+    -configuration "$CONFIGURATION" \\
+    -archivePath "$ARCHIVE_PATH" \\
+    -allowProvisioningUpdates \\
+    CODE_SIGN_STYLE=Automatic \\
+    DEVELOPMENT_TEAM="$TEAM_ID" \\
+    CODE_SIGNING_ALLOWED=YES
+else
+  xcodebuild archive \\
+    -project Vader.xcodeproj \\
+    -scheme Vader \\
+    -destination 'generic/platform=iOS' \\
+    -configuration "$CONFIGURATION" \\
+    -archivePath "$ARCHIVE_PATH" \\
+    CODE_SIGN_STYLE=Manual \\
+    DEVELOPMENT_TEAM="$TEAM_ID" \\
+    CODE_SIGNING_ALLOWED=YES
+fi
+
+echo "Archive created at $ARCHIVE_PATH"
+`;
+
+function buildExportOptionsPlist(
+    teamId: string,
+    upload: boolean
+): string {
+    return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key>
+  <string>app-store-connect</string>
+  <key>destination</key>
+  <string>${upload ? "upload" : "export"}</string>
+  <key>teamID</key>
+  <string>${teamId}</string>
+  <key>signingStyle</key>
+  <string>automatic</string>
+  <key>uploadSymbols</key>
+  <true/>
+  <key>stripSwiftSymbols</key>
+  <true/>
+  <key>compileBitcode</key>
+  <false/>
+</dict>
+</plist>`;
+}
+
 export async function buildIOS(
     {
         bin,
         projectRoot,
         distDir,
         config,
+        production = false,
     }: BuildIOSOptions,
     DEVMODE: boolean = false,
     ServerUrl?: string
@@ -444,11 +578,32 @@ export async function buildIOS(
         );
     }
 
-    const configuration = ios.build?.configuration ?? "Debug";
+    const isProduction = production === true;
 
-    if (ios.build?.destination === "device") {
+    const configuration = isProduction
+        ? "Release"
+        : ios.build?.configuration ?? "Debug";
+
+    if (isProduction) {
+        if (!ios.signing?.teamId) {
+            throw new Error(
+                "production=true requires platforms.ios.signing.teamId."
+            );
+        }
+
+        if (
+            ios.signing.mode === "manual" &&
+            (!ios.signing.p12Path || !ios.signing.provisioningProfilePath)
+        ) {
+            throw new Error(
+                "manual signing requires p12Path and provisioningProfilePath."
+            );
+        }
+    }
+
+    if (ios.build?.destination === "device" && !isProduction) {
         throw new Error(
-            "Physical iOS device builds are not supported yet. Use destination: simulator."
+            "Physical iOS device builds require production=true. Use production: true for device/IPA builds."
         );
     }
 
@@ -481,10 +636,19 @@ export async function buildIOS(
         "Vader.app"
     );
 
+    const outputIpa = path.join(
+        outputDirectory,
+        "Vader.ipa"
+    );
+
     let client: Client | undefined;
 
     try {
-        console.log("Preparing iOS build...");
+        console.log(
+            isProduction
+                ? "Preparing iOS production build (device/IPA)..."
+                : "Preparing iOS simulator build..."
+        );
 
         // ----------------------------
         // Stage native template
@@ -590,9 +754,7 @@ export async function buildIOS(
                 );
             }
 
-            if (
-                !copiedFiles.includes("index.html")
-            ) {
+            if (!copiedFiles.includes("index.html")) {
                 throw new Error(
                     "Frontend dist directory does not contain index.html."
                 );
@@ -646,8 +808,10 @@ targets:
         MARKETING_VERSION: ${JSON.stringify(version)}
         CURRENT_PROJECT_VERSION: "${buildNumber}"
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
-        CODE_SIGNING_ALLOWED: NO
+        SUPPORTED_PLATFORMS: ${isProduction ? '"iphoneos"' : '"iphoneos iphonesimulator"'}
+        CODE_SIGNING_ALLOWED: ${isProduction ? "YES" : "NO"}
+        ${isProduction && ios.signing?.teamId ? `DEVELOPMENT_TEAM: ${JSON.stringify(ios.signing.teamId)}` : ""}
+        ${isProduction ? `CODE_SIGN_STYLE: ${ios.signing?.mode === "manual" ? "Manual" : "Automatic"}` : ""}
 `;
 
         await fs.writeFile(
@@ -660,14 +824,29 @@ targets:
         // with the project and can be run/debugged manually on the Mac.
         const localBuildScript = path.join(
             projectDirectory,
-            "build.sh"
+            isProduction ? "build-production.sh" : "build.sh"
         );
 
         await fs.writeFile(
             localBuildScript,
-            REMOTE_BUILD_SCRIPT,
+            isProduction
+                ? REMOTE_PRODUCTION_BUILD_SCRIPT
+                : REMOTE_BUILD_SCRIPT,
             "utf8"
         );
+
+        if (isProduction) {
+            const shouldUpload = ios.testflight?.upload === true;
+
+            await fs.writeFile(
+                path.join(projectDirectory, "ExportOptions.plist"),
+                buildExportOptionsPlist(
+                    ios.signing!.teamId,
+                    shouldUpload
+                ),
+                "utf8"
+            );
+        }
 
         // ----------------------------
         // Connect to remote Mac
@@ -722,6 +901,61 @@ targets:
         );
 
         // ----------------------------
+        // Production: upload signing assets (manual mode)
+        // ----------------------------
+
+        if (isProduction && ios.signing?.mode === "manual") {
+            const sftpPre = await getSFTP(client);
+
+            const signingDir = path.posix.join(
+                remoteProject,
+                "signing"
+            );
+
+            await remoteMkdir(sftpPre, signingDir);
+
+            const remoteP12 = path.posix.join(
+                signingDir,
+                "cert.p12"
+            );
+
+            const remoteProfile = path.posix.join(
+                signingDir,
+                "profile.mobileprovision"
+            );
+
+            await new Promise<void>((resolve, reject) => {
+                sftpPre.fastPut(
+                    ios.signing!.p12Path!,
+                    remoteP12,
+                    (err) => (err ? reject(err) : resolve())
+                );
+            });
+
+            await new Promise<void>((resolve, reject) => {
+                sftpPre.fastPut(
+                    ios.signing!.provisioningProfilePath!,
+                    remoteProfile,
+                    (err) => (err ? reject(err) : resolve())
+                );
+            });
+
+            const p12Password = ios.signing.p12Password ?? "";
+
+            await executeRemote(
+                client,
+                `security create-keychain -p "" vader-sign.keychain || true && ` +
+                `security unlock-keychain -p "" vader-sign.keychain && ` +
+                `security import ${escapeShell(remoteP12)} ` +
+                `-k vader-sign.keychain -P ${escapeShell(p12Password)} -T /usr/bin/codesign && ` +
+                `security set-key-partition-list -S apple-tool:,apple: -k "" vader-sign.keychain && ` +
+                `mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles" && ` +
+                `cp ${escapeShell(remoteProfile)} ` +
+                `"$HOME/Library/MobileDevice/Provisioning Profiles/"`
+            );
+        }
+
+        // ----------------------------
         // Upload project
         // ----------------------------
 
@@ -742,8 +976,144 @@ targets:
 
         console.log("iOS project uploaded.");
 
+        if (isProduction) {
+            // ----------------------------
+            // Production: Archive
+            // ----------------------------
+
+            console.log("Generating Xcode project and archiving...");
+
+            const remoteBuildScript = path.posix.join(
+                remoteProject,
+                "build-production.sh"
+            );
+
+            const remoteCommand = [
+                `chmod +x ${escapeShell(remoteBuildScript)}`,
+                `bash ${escapeShell(remoteBuildScript)} ` +
+                `${escapeShell(remoteProject)} ` +
+                `${escapeShell(configuration)} ` +
+                `${escapeShell(remoteDerivedData)} ` +
+                `${escapeShell(ios.signing!.teamId)} ` +
+                `${escapeShell(ios.signing!.mode ?? "automatic")}`,
+            ].join(" && ");
+
+            console.log("[iOS Remote Command]", remoteCommand);
+
+            await executeRemote(client, remoteCommand);
+
+            console.log("Xcode archive completed.");
+
+            // ----------------------------
+            // Production: Export / Upload
+            // ----------------------------
+
+            const shouldUpload = ios.testflight?.upload === true;
+
+            if (
+                shouldUpload &&
+                (!ios.testflight?.apiKeyPath ||
+                    !ios.testflight?.apiKeyId ||
+                    !ios.testflight?.apiIssuerId)
+            ) {
+                throw new Error(
+                    "testflight.upload=true requires apiKeyPath, apiKeyId, and apiIssuerId."
+                );
+            }
+
+            let exportArgs =
+                `xcodebuild -exportArchive ` +
+                `-archivePath ${escapeShell(
+                    path.posix.join(remoteDerivedData, "Vader.xcarchive")
+                )} ` +
+                `-exportPath ${escapeShell(
+                    path.posix.join(remoteDerivedData, "ipa")
+                )} ` +
+                `-exportOptionsPlist ${escapeShell(
+                    path.posix.join(remoteProject, "ExportOptions.plist")
+                )} ` +
+                `-allowProvisioningUpdates`;
+
+            if (
+                shouldUpload &&
+                ios.testflight?.apiKeyPath &&
+                ios.testflight?.apiKeyId &&
+                ios.testflight?.apiIssuerId
+            ) {
+                const sftpKey = await getSFTP(client);
+
+                const remoteKey = path.posix.join(
+                    remoteProject,
+                    "AuthKey.p8"
+                );
+
+                await new Promise<void>((resolve, reject) => {
+                    sftpKey.fastPut(
+                        ios.testflight!.apiKeyPath!,
+                        remoteKey,
+                        (err) => (err ? reject(err) : resolve())
+                    );
+                });
+
+                exportArgs +=
+                    ` -authenticationKeyPath ${escapeShell(remoteKey)}` +
+                    ` -authenticationKeyID ${escapeShell(ios.testflight.apiKeyId)}` +
+                    ` -authenticationKeyIssuerID ${escapeShell(ios.testflight.apiIssuerId)}`;
+            }
+
+            console.log("[iOS Export]", exportArgs);
+
+            await executeRemote(client, exportArgs);
+
+            console.log(
+                shouldUpload
+                    ? "IPA exported and upload to TestFlight requested."
+                    : "IPA exported."
+            );
+
+            // ----------------------------
+            // Download IPA
+            // ----------------------------
+
+            const remoteIpaPath = path.posix.join(
+                remoteDerivedData,
+                "ipa",
+                "Vader.ipa"
+            );
+
+            await fs.mkdir(outputDirectory, {
+                recursive: true,
+            });
+
+            await fs.rm(outputIpa, {
+                force: true,
+            });
+
+            console.log("Downloading compiled IPA...");
+
+            const sftpDl = await getSFTP(client);
+
+            await new Promise<void>((resolve, reject) => {
+                sftpDl.fastGet(remoteIpaPath, outputIpa, (err) => {
+                    if (err) reject(err);
+                    else resolve();
+                });
+            });
+
+            console.log("IPA downloaded:", outputIpa);
+
+            return {
+                localPath: outputIpa,
+                remotePath: remoteIpaPath,
+                bundleId,
+                artifactType: "ipa",
+                ipaPath: outputIpa,
+                uploadedToTestFlight: shouldUpload,
+            };
+        }
+
         // ----------------------------
-        // Generate and compile
+        // Simulator: Generate and compile
         // ----------------------------
 
         console.log("Generating Xcode project and building...");
@@ -833,6 +1203,7 @@ targets:
             localPath: outputApp,
             remotePath: remoteApp,
             bundleId,
+            artifactType: "app",
         };
     } finally {
         client?.end();

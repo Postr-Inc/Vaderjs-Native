@@ -87,8 +87,31 @@ ${JSON.stringify({ imports: opts.importMap }, null, 2)}
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
+  />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#080b12" />
   <title>${opts.appName}</title>
+  <style>
+    /* Paint the WebView dark BEFORE the JS module loads — kills the white flash */
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #080b12;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-text-size-adjust: 100%;
+    }
+    #app {
+      width: 100%;
+      height: 100%;
+      background: #080b12;
+    }
+  </style>
   ${importMapScript}
   ${opts.htmlInjections.join("\n")}
 </head>
