@@ -35,8 +35,12 @@ import {
 
 const NPM_PACKAGE = "vaderjs-native";
 
-export type BuildTarget = "windows" | "linux" | "android";
-
+export type BuildTarget =
+  | "windows"
+  | "linux"
+  | "android"
+  | "ios";
+  
 export interface LocalBinaryManifest {
   binaries: Partial<
     Record<
@@ -89,7 +93,8 @@ async function readLocalBinaryManifest(): Promise<LocalBinaryManifest> {
       if (
         platform === "windows" ||
         platform === "linux" ||
-        platform === "android"
+        platform === "android" ||
+        platform === "ios"
       ) {
         return {
           binaries: {

@@ -94,7 +94,7 @@ async function download(url: string, dest: string): Promise<void> {
 // ─── binary downloads ────────────────────────────────────────────────────────
 
 export async function fetchBinary(
-  platform: "android" | "windows" | "linux",
+  platform: "android" | "windows" | "linux" | "ios",
   version: string
 ): Promise<string> {
   const platformDir = path.join(CACHE_ROOT, version, platform);

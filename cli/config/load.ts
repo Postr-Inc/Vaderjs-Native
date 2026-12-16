@@ -1,45 +1,125 @@
-import fs from "fs/promises";
-import path from "path";
-import type { Config } from "../../config";
+/* -------------------------------------------------
+   Core Config Types
+------------------------------------------------- */
 
-const configCache = new Map<string, { config: Config; mtime: number }>();
+export type HostProvider =
+  | 'vercel'
+  | 'netlify'
+  | 'aws'
+  | 'gcp'
+  | 'azure'
+  | 'heroku'
+  | 'apache'
+  | 'custom'
+  | 'none';
 
-export async function loadConfig(projectDir?: string): Promise<Config> {
-  projectDir = projectDir || process.cwd();
-  const configKey = `config-${projectDir}`;
+/* -------------------------------------------------
+   App Metadata
+------------------------------------------------- */
 
-  const configPathJs = path.join(projectDir, "vaderjs.config.js");
-  const configPathTs = path.join(projectDir, "vaderjs.config.ts");
+export type AppVersion = {
+  code: number;
+  name: string;
+};
 
-  let configPath: string | null = null;
-  let stat: any = null;
+export type AppConfig = {
+  name: string;
+  id: string;
+  version: AppVersion;
+  description?: string;
+};
 
-  try {
-    stat = await fs.stat(configPathTs);
-    configPath = configPathTs;
-  } catch {
-    try {
-      stat = await fs.stat(configPathJs);
-      configPath = configPathJs;
-    } catch {
-      return {};
-    }
+/* -------------------------------------------------
+   Platform Configs
+------------------------------------------------- */
+
+export type AndroidConfig = {
+  minSdk?: number;
+  targetSdk?: number;
+  permissions?: string[];
+  icon?: string;
+  splash?: string;
+  deepLinks?: string[]
+
+  signing?: {
+    keystore: string;
+    storePassword: string;
+    keyAlias: string;
+    keyPassword: string;
+  };
+};
+export type WindowsConfig = {
+  publisher: string;
+  icon: string;
+  executionAlias: string; 
+  sdkVersion: string
+  minSdkVersion: string, 
+};
+export type WebConfig = {
+  title?: string;
+  themeColor?: string;
+  basePath?: string;
+  build_type?: "spa" | "mpa";
+};
+
+export type PlatformsConfig = {
+  android?: AndroidConfig;
+  web?: WebConfig;
+
+  // future
+  ios?: Record<string, any>;
+  windows?: WindowsConfig;
+  macos?: Record<string, any>;
+  linux?: LinuxConfig;
+};
+
+export type LinuxConfig = {
+  buildProfile?: "Debug" | "Release";
+  /** Additional pkg-config packages; core GTK, WebKitGTK, libsoup, JSON-GLib, and OpenSSL packages are always included. */
+  pkgConfigPackages?: string[];
+  maintainer?: string;
+};
+/* -------------------------------------------------
+   Main VaderJS Config
+------------------------------------------------- */
+
+export type Config = {
+  /** Dev server */
+  server:{
+    port?: number;
+  }
+  host?: string;
+
+  importCSS?: {
+    files: string[];
   }
 
-  if (stat && configPath) {
-    const cached = configCache.get(configKey);
-    if (cached && cached.mtime === stat.mtimeMs) return cached.config;
+  /** Plugin system */
+  plugins?: any[];
+  generateTypes?: boolean;
 
-    const userConfig = (await import(`file://${configPath}`)).default;
-    configCache.set(configKey, { config: userConfig, mtime: stat.mtimeMs });
-    return userConfig;
-  }
+  /** Hosting */
+  host_provider?: HostProvider;
+  host_provider_options?: Record<string, any>;
 
-  return {};
-}
+  /** App metadata */
+  app?: AppConfig;
 
-export function defineConfig(config: Config): Config {
+  /** Platform-specific configuration */
+  platforms?: PlatformsConfig;
+};
+
+/* -------------------------------------------------
+   defineConfig helper
+------------------------------------------------- */
+export  function loadConfig(configPath: string): Config {
+  const configModule = require(configPath);
+  const config = configModule.default || configModule;
   return config;
 }
 
-export type { Config };
+export default function defineConfig(config: Config): Config {
+  return config;
+}
+
+ 

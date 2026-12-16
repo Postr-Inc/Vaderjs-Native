@@ -203,8 +203,7 @@ async function main() {
     build: async () => {
       await doBuild(false);
     },
-    serve: async () => {
-      await doBuild(false);
+    serve: async () => { 
       await runProdServer();
     },
   };

@@ -62,12 +62,26 @@ export type WebConfig = {
   build_type?: "spa" | "mpa";
 };
 
+export type IosConfig = {
+  remote: {
+    host: string;
+    username: string;
+    password?: string;
+    port?: number;
+    remoteDirectory?: string;
+  };
+
+  build?: {
+    configuration?: "Debug" | "Release";
+    destination?: "simulator" | "device";
+  };
+};
+
 export type PlatformsConfig = {
   android?: AndroidConfig;
-  web?: WebConfig;
-
+  web?: WebConfig; 
   // future
-  ios?: Record<string, any>;
+  ios?: IosConfig;
   windows?: WindowsConfig;
   macos?: Record<string, any>;
   linux?: LinuxConfig;

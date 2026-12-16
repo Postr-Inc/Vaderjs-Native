@@ -11,3 +11,8 @@ export function getVaderCacheDir(): string {
   }
   return path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache"), "vaderjs");
 }
+
+/** Returns VaderJS' binaries cache directory on Windows, macOS and Linux. */
+export function getBinariesCacheDir(): string {
+  return getVaderCacheDir();
+}

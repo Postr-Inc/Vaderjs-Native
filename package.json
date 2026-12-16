@@ -6,6 +6,7 @@
     "bin": {
         "vaderjs": "./main.ts"
     },
+    "type": "module",
     "repository": {
         "type": "git",
         "url": "https://github.com/Postr-Inc/Vaderjs-Native"
@@ -15,6 +16,7 @@
         "vaderjs-types": "latest",
         "extract-zip": "latest",
         "esbuild": "latest",
-        "fs-extra": "latest"
+        "fs-extra": "latest",
+        "ssh2":"latest"
     }
 }
