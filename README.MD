@@ -70,9 +70,11 @@ export PATH="$PATH:$ANDROID_HOME/platform-tools"
 ```
 
 On Windows, set `ANDROID_HOME` and add `%ANDROID_HOME%\platform-tools` to `PATH` in Environment Variables.
-
 ### iOS
 
+<img src="https://raw.githubusercontent.com/Postr-Inc/Vaderjs-Native/refs/heads/main/images/Screenshot%202026-12-15%20235742.png" />
+ 
+ 
 iOS builds require a Mac with:
 
 - macOS
