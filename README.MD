@@ -17,14 +17,9 @@ The Windows App SDK is managed by the VaderNative build script.
 
 ### Linux
 
-Linux builds require a C++ compiler, `pkg-config`, GTK 3, WebKitGTK 4.1, libsoup 3,
-JSON-GLib, and OpenSSL. Linux secure storage encrypts a per-app local file with
-AES-256-GCM and uses a persistent key supplied through `VADERJS_SECURE_STORE_KEY`.
-No desktop Secret Service is required, and secure storage never falls back to browser
-storage.
-Use a distro whose repositories provide `webkit2gtk-4.1` and `libsoup-3.0` development
-packages. Ubuntu 20.04 (Focal) does not provide these packages in its standard repositories;
-use Ubuntu 24.04 or newer on WSL instead.
+Linux builds require a C++ compiler, `pkg-config`, GTK 3, WebKitGTK 4.1, libsoup 3, JSON-GLib, and OpenSSL. Linux secure storage encrypts a per-app local file with AES-256-GCM and uses a persistent key supplied through `VADERJS_SECURE_STORE_KEY`. No desktop Secret Service is required, and secure storage never falls back to browser storage.
+
+Use a distro whose repositories provide `webkit2gtk-4.1` and `libsoup-3.0` development packages. Ubuntu 20.04 (Focal) does not provide these packages in its standard repositories; use Ubuntu 24.04 or newer on WSL instead.
 
 On Ubuntu 24.04 or newer, install the build dependencies with:
 
@@ -33,11 +28,9 @@ sudo apt update
 sudo apt install build-essential cmake git pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjson-glib-dev libssl-dev dpkg-dev
 ```
 
-For WSL, keeping the project under the Linux home directory (for example, `~/projects`)
-avoids Windows-mount permission limitations and is usually faster than building under `/mnt/c`.
-The Linux template in `build/linux-src/linux` is retained between builds. The native
-source tree is copied from the binary cache only when `binaryVersion` changes, and
-`view.cpp` is not rewritten when its patched contents are unchanged.
+For WSL, keeping the project under the Linux home directory (for example, `~/projects`) avoids Windows-mount permission limitations and is usually faster than building under `/mnt/c`.
+
+The Linux template in `build/linux-src/linux` is retained between builds. The native source tree is copied from the binary cache only when `binaryVersion` changes, and `view.cpp` is not rewritten when its patched contents are unchanged.
 
 On Fedora:
 
@@ -45,9 +38,7 @@ On Fedora:
 sudo dnf install gcc-c++ cmake git pkgconf-pkg-config gtk3-devel webkit2gtk4.1-devel libsoup3-devel json-glib-devel openssl-devel rpm-build
 ```
 
-The WebView C++ wrapper (`webview/webview.h`) is separate from WebKitGTK and is not
-provided by those system packages. Install its headers once (the template currently uses
-WebView 0.12.0):
+The WebView C++ wrapper (`webview/webview.h`) is separate from WebKitGTK and is not provided by those system packages. Install its headers once (the template currently uses WebView 0.12.0):
 
 ```bash
 mkdir -p ~/src
@@ -65,8 +56,7 @@ cmake --build webview/build
 sudo cmake --install webview/build
 ```
 
-By default, the build looks for the installed headers under `/usr/local/include` or
-`/usr/include`. Set `WEBVIEW_INCLUDE_DIR` to a different include root if needed.
+By default, the build looks for the installed headers under `/usr/local/include` or `/usr/include`. Set `WEBVIEW_INCLUDE_DIR` to a different include root if needed.
 
 ### Android
 
@@ -80,6 +70,45 @@ export PATH="$PATH:$ANDROID_HOME/platform-tools"
 ```
 
 On Windows, set `ANDROID_HOME` and add `%ANDROID_HOME%\platform-tools` to `PATH` in Environment Variables.
+
+### iOS
+
+iOS builds require a Mac with:
+
+- macOS
+- Xcode 26 or later (with the iOS SDK)
+- Xcode Command Line Tools
+- XcodeGen
+- An available iOS Simulator or connected iPhone
+
+Install XcodeGen:
+
+```bash
+brew install xcodegen
+```
+
+Verify the development tools:
+
+```bash
+xcode-select -p
+xcodebuild -version
+xcodegen --version
+```
+
+**Windows development with a remote Mac**
+
+You can develop VaderNative projects on Windows and use a remote Mac to compile and run iOS applications.
+
+The remote Mac must:
+
+- Have SSH access enabled.
+- Have Xcode and XcodeGen installed.
+- Be reachable from the Windows development machine.
+- Have an iOS Simulator installed for simulator development.
+
+Configure the remote Mac connection in your VaderNative iOS configuration. The CLI uses the remote machine for native project generation, Xcode builds, simulator deployment, and native log streaming.
+
+The Windows machine remains the primary development environment. Frontend development and project editing happen locally, while the Mac handles Apple-specific build tools.
 
 ## Getting started
 
@@ -96,10 +125,9 @@ bun run vaderjs init my-app
 cd my-app
 ```
 
-The initializer offers three starters: a VaderUI/DaisyUI Todo app, a reaction game,
-and a Native Studio showcase. The Todo starter selects VaderUI automatically; choose
-a UI framework for the other starters. The initializer installs the generated project's
-dependencies. The following examples show the main app files.
+The initializer offers three starters: a VaderUI/DaisyUI Todo app, a reaction game, and a Native Studio showcase. The Todo starter selects VaderUI automatically; choose a UI framework for the other starters. The initializer installs the generated project's dependencies.
+
+The following examples show the main app files.
 
 Create a page such as `app/index.tsx`:
 
@@ -188,6 +216,9 @@ export default {
     linux: {
       maintainer: "Your Name <you@example.com>",
     },
+    ios: {
+      // iOS-specific configuration
+    },
   },
 };
 ```
@@ -217,14 +248,16 @@ bun run vaderjs dev
 bun run vaderjs windows:dev
 bun run vaderjs android:dev
 bun run vaderjs linux:dev
+bun run vaderjs ios:dev
 ```
 
-Linux development builds the native host once, launches it directly (without
-creating or installing a `.deb`), and loads the frontend from the configured dev
-server. Frontend changes rebuild and reload in the native window; changes to the
-native C++ host require restarting `linux:dev`. Linux detects frontend changes
-by polling project files, which also works around recursive filesystem watcher
-limitations in WSL.
+Linux development builds the native host once, launches it directly (without creating or installing a `.deb`), and loads the frontend from the configured dev server. Frontend changes rebuild and reload in the native window; changes to the native C++ host require restarting `linux:dev`.
+
+Linux detects frontend changes by polling project files, which also works around recursive filesystem watcher limitations in WSL.
+
+iOS development uses the native iOS host and loads the frontend from the configured development server. Frontend updates can be delivered through the development WebSocket connection, allowing the iOS WebView to reload when application files change.
+
+When developing from Windows, the iOS development server must be reachable from the remote Mac and the iOS Simulator. Use the Windows machine's network-accessible IP address rather than `localhost` when configuring the development URL.
 
 ### Production builds
 
@@ -236,34 +269,63 @@ bun run vaderjs build
 bun run vaderjs windows:build
 bun run vaderjs android:build
 bun run vaderjs linux:build
+bun run vaderjs ios:build
 
 # Serve the production web build
 bun run vaderjs serve
 ```
 
-The Windows build creates a single-file executable in `release/`. The Linux build creates an executable and, when the corresponding package tools are installed, `.deb` and `.rpm` installer packages in `release/linux/`.
+The Windows build creates a single-file executable in `release/`.
+
+The Linux build creates an executable and, when the corresponding package tools are installed, `.deb` and `.rpm` installer packages in `release/linux/`.
+
+The iOS build uses Xcode to compile the native application. The resulting application can be deployed to an iOS Simulator or prepared for device distribution using the appropriate Apple signing configuration.
+
+## Native APIs
+
+VaderNative provides native functionality through a shared JavaScript API, with platform-specific implementations.
+
+### iOS
+
+The iOS native bridge connects JavaScript to Swift through a WebKit message handler. Native commands are dispatched by the Swift native dispatcher.
+
+Implemented functionality includes:
+
+- Platform and system information.
+- Application container paths.
+- Sandboxed filesystem operations.
+- Keychain-backed secure storage.
+- Native JavaScript-to-Swift messaging.
+
+Filesystem operations are restricted to the application's container for security.
+
+Secure storage uses the iOS Keychain rather than browser storage. Keychain entries use device-only accessibility settings.
+
+### Linux
 
 Linux exposes filesystem, window, and OS APIs through direct native WebView bindings.
-HTTP requests are performed by libsoup in the application process. Secure storage uses
-AES-256-GCM to encrypt a per-app file under the user's data directory. The 32-byte key
-must be supplied as 64 hexadecimal characters in `VADERJS_SECURE_STORE_KEY`; generate
-one with `openssl rand -hex 32` and keep the same key for future launches. Without a
-valid key, `secureStore.isAvailable()` returns false and storage calls fail rather than
-using localStorage. External links use the desktop URI handler, with WSL fallbacks
-through `wslview` and `explorer.exe`.
-This protects copied ciphertext when the key is kept separately; processes or users
-that can read the app's environment can also read its key.
-Secrets saved by earlier Linux builds to a Secret Service are not imported automatically.
-The Linux packages declare GTK, WebKitGTK, libsoup, JSON-GLib, and OpenSSL as system
-dependencies rather than embedding the browser runtime. Install `dpkg-deb` to create a
-Debian package and `rpmbuild` to create an RPM. At least one of these tools must be
-available for a production Linux build to finish.
-Linux package and executable names use a `vaderjs-` prefix to avoid collisions with system commands. Production builds embed the frontend resources in the executable and serve them over a local HTTP origin; development builds load the configured dev server.
-The WebView C++ headers are needed only to compile the app; they are not required on
-the end user's machine.
 
-Configure `VADERJS_SECURE_STORE_KEY` in the environment used to launch the Linux app.
-The [Linux wiki](wiki/Linux.md#secure-store-key-setup) includes a headless WSL example.
+HTTP requests are performed by libsoup in the application process.
+
+Secure storage uses AES-256-GCM to encrypt a per-app file under the user's data directory. The 32-byte key must be supplied as 64 hexadecimal characters in `VADERJS_SECURE_STORE_KEY`; generate one with `openssl rand -hex 32` and keep the same key for future launches.
+
+Without a valid key, `secureStore.isAvailable()` returns false and storage calls fail rather than using localStorage.
+
+External links use the desktop URI handler, with WSL fallbacks through `wslview` and `explorer.exe`.
+
+This protects copied ciphertext when the key is kept separately; processes or users that can read the app's environment can also read its key.
+
+Secrets saved by earlier Linux builds to a Secret Service are not imported automatically.
+
+The Linux packages declare GTK, WebKitGTK, libsoup, JSON-GLib, and OpenSSL as system dependencies rather than embedding the browser runtime.
+
+Install `dpkg-deb` to create a Debian package and `rpmbuild` to create an RPM. At least one of these tools must be available for a production Linux build to finish.
+
+Linux package and executable names use a `vaderjs-` prefix to avoid collisions with system commands. Production builds embed the frontend resources in the executable and serve them over a local HTTP origin; development builds load the configured dev server.
+
+The WebView C++ headers are needed only to compile the app; they are not required on the end user's machine.
+
+Configure `VADERJS_SECURE_STORE_KEY` in the environment used to launch the Linux app. The [Linux wiki](wiki/Linux.md#secure-store-key-setup) includes a headless WSL example.
 
 ## Wiki
 
@@ -276,6 +338,7 @@ VaderNative streams native logs to the terminal:
 
 - **Windows:** Tails `app.log` using a shared-access stream, including when the app UI freezes.
 - **Android:** Filters `logcat` to show the app's tags.
+- **iOS:** Streams native application logs from the remote Mac during simulator development.
 
 ## Project structure
 
@@ -297,4 +360,5 @@ VaderNative streams native logs to the terminal:
 - **File-based routing:** Build routes from your application structure.
 - **SPA/MPA support:** Choose the application architecture that fits your project.
 - **Plugin system and hot reloading:** Extend the framework and iterate quickly.
-- **Cross-platform:** Build for web, Android, Windows, and Linux from one codebase.
+- **Native iOS integration:** Connect JavaScript to Swift through a native WebKit bridge.
+- **Cross-platform:** Build for web, Android, iOS, Windows, and Linux from one codebase.
