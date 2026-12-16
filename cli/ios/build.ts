@@ -97,13 +97,21 @@ export function connectSSH(
  *    `xcodebuild` resolve in a non-interactive SSH shell (Apple Silicon
  *    Homebrew lives in /opt/homebrew/bin, not /usr/local/bin).
  */
+
 export function executeRemote(
     client: Client,
     command: string
 ): Promise<string> {
     return new Promise((resolve, reject) => {
         // Ensure a predictable PATH for non-login SSH shells.
-        const wrapped = `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; ${command}`;
+        const marker = "__VADER_REMOTE_EXIT__";
+
+        const wrapped =
+            `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; ` +
+            `${command}; ` +
+            `__vader_exit=$?; ` +
+            `printf '\\n${marker}%s\\n' "$__vader_exit"; ` +
+            `exit "$__vader_exit"`;
 
         client.exec(wrapped, (error, stream) => {
             if (error) {
@@ -117,29 +125,58 @@ export function executeRemote(
             let exitSignal: string | null = null;
             let stdoutEnded = false;
             let stderrEnded = false;
+            let settled = false;
 
             const maybeFinish = () => {
-                if (!stdoutEnded || !stderrEnded) return;
+                if (!stdoutEnded || !stderrEnded || settled) return;
 
-                if (exitCode !== null && exitCode !== 0) {
+                settled = true;
+
+                // Prefer the shell-generated exit marker.
+                const markerRegex = new RegExp(
+                    `${marker}(\\d+)\\s*$`
+                );
+
+                const match = stdout.match(markerRegex);
+
+                const resolvedExitCode = match
+                    ? Number(match[1])
+                    : exitCode;
+
+                const cleanStdout = stdout
+                    .replace(
+                        new RegExp(`\\n?${marker}\\d+\\s*$`),
+                        ""
+                    )
+                    .trim();
+
+                if (resolvedExitCode === null) {
                     reject(
                         new Error(
-                            `Remote command failed.\nExit code: ${exitCode}\nSignal: ${exitSignal ?? "undefined"}\nCOMMAND:\n${command}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`
+                            `Remote command ended without an exit code.\n` +
+                            `COMMAND:\n${command}\n` +
+                            `STDERR:\n${stderr}\n` +
+                            `STDOUT:\n${cleanStdout}`
                         )
                     );
                     return;
                 }
 
-                if (exitCode === null) {
+                if (resolvedExitCode !== 0) {
                     reject(
                         new Error(
-                            `Remote command ended without an exit code.\nCOMMAND:\n${command}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`
+                            `Remote command failed.\n` +
+                            `Exit code: ${resolvedExitCode}\n` +
+                            `Signal: ${exitSignal ?? "undefined"}\n` +
+                            `COMMAND:\n${command}\n` +
+                            `STDERR:\n${stderr}\n` +
+                            `STDOUT:\n${cleanStdout}`
                         )
                     );
                     return;
                 }
 
-                resolve(stdout.trim());
+                resolve(cleanStdout);
             };
 
             stream.on("data", (data: Buffer) => {
@@ -154,12 +191,14 @@ export function executeRemote(
                 process.stderr.write(`[Mac Error] ${output}`);
             });
 
-            stream.on("exit", (code: number | null, signal: string | null) => {
-                exitCode = code;
-                exitSignal = signal;
-                // Both streams may already be ended; try to finish.
-                maybeFinish();
-            });
+            stream.on(
+                "exit",
+                (code: number | null, signal: string | null) => {
+                    exitCode = code;
+                    exitSignal = signal;
+                    maybeFinish();
+                }
+            );
 
             stream.on("end", () => {
                 stdoutEnded = true;
@@ -172,11 +211,12 @@ export function executeRemote(
             });
 
             stream.on("error", (err: Error) => {
+                if (settled) return;
+                settled = true;
                 reject(err);
             });
 
             stream.on("close", () => {
-                // Fallback: if `end` never fired (rare), mark both ended.
                 stdoutEnded = true;
                 stderrEnded = true;
                 maybeFinish();
@@ -184,6 +224,7 @@ export function executeRemote(
         });
     });
 }
+
 
 function getSFTP(client: Client): Promise<SFTPWrapper> {
     return new Promise((resolve, reject) => {
