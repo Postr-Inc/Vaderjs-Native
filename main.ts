@@ -14,10 +14,12 @@ import { androidDev } from "./cli/android/dev.js";
 import { buildAndroid } from "./cli/android/build";
 import { buildWindows } from "./cli/windows/build";
 import openWinApp from "./cli/windows/dev";
-import {openLinuxApp} from "./cli/linux/dev";
+import { openLinuxApp } from "./cli/linux/dev";
 import linuxBuild from "./cli/linux/build";
 import runDevServer, { runProdServer } from "./cli/web/server";
 import type { Config } from "./config";
+import { buildIOS } from "vaderjs-native/cli/ios/build";
+import { iosDev } from "vaderjs-native/cli/ios/dev";
 
 const PROJECT_ROOT = process.cwd();
 const PUBLIC_DIR = path.join(PROJECT_ROOT, "public");
@@ -193,6 +195,27 @@ async function main() {
       await runDevServer({ build: false });
       openLinuxApp(devBinary, config.server.port || 3000);
     },
+    "ios:build": async () => {
+      const binary = await ensureBinary(PROJECT_ROOT, "ios");
+
+      await doBuild(false, binary);
+
+      const config = await loadConfig();
+
+      const output = await buildIOS({
+        bin: binary.path,
+        projectRoot: PROJECT_ROOT,
+        distDir: path.join(PROJECT_ROOT, "dist"),
+        config,
+      });
+
+      logger.success(`iOS build completed: ${output} 🚀`);
+    },
+    "ios:dev": async () => {
+      const bin = await ensureBinary(PROJECT_ROOT, "ios")
+      await doBuild(false, bin)
+      await iosDev(bin.path)
+    },
     "linux:build": async () => {
       const bin = await ensureBinary(PROJECT_ROOT, "linux");
       await doBuild(false, bin);
@@ -203,7 +226,7 @@ async function main() {
     build: async () => {
       await doBuild(false);
     },
-    serve: async () => { 
+    serve: async () => {
       await runProdServer();
     },
   };
