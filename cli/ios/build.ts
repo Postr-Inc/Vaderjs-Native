@@ -1,10 +1,8 @@
-
 import { Client, type SFTPWrapper } from "ssh2";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { loadConfig } from "vaderjs-native/config";
-var config = await loadConfig(process.cwd() + "/vaderjs.config.ts")
+
 type IOSConfig = {
     remote: {
         host: string;
@@ -40,6 +38,11 @@ export type BuildIOSOptions = {
     };
 };
 
+export type BuildIOSResult = {
+    localPath: string;
+    remotePath: string;
+    bundleId: string;
+};
 
 export function getHostIPv4(): string {
     const interfaces = os.networkInterfaces();
@@ -63,7 +66,9 @@ export function escapeShell(value: string): string {
     return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-export function connectSSH(config: IOSConfig["remote"]): Promise<Client> {
+export function connectSSH(
+    config: IOSConfig["remote"]
+): Promise<Client> {
     return new Promise((resolve, reject) => {
         const client = new Client();
 
@@ -80,36 +85,101 @@ export function connectSSH(config: IOSConfig["remote"]): Promise<Client> {
     });
 }
 
+/**
+ * Execute a command on the remote Mac.
+ *
+ * Fixes vs. the original:
+ *  - We do NOT reject inside the `close` handler while stderr may still be
+ *    flushing. We wait for both stdout and stderr to end, and capture the exit
+ *    code from the `exit` event.
+ *  - We always include stderr/stdout in the rejection so failures are visible.
+ *  - We prepend Homebrew / local bin paths to PATH so `xcodegen` and
+ *    `xcodebuild` resolve in a non-interactive SSH shell (Apple Silicon
+ *    Homebrew lives in /opt/homebrew/bin, not /usr/local/bin).
+ */
 export function executeRemote(
     client: Client,
     command: string
 ): Promise<string> {
     return new Promise((resolve, reject) => {
-        client.exec(command, (error, stream) => {
-            if (error) return reject(error);
+        // Ensure a predictable PATH for non-login SSH shells.
+        const wrapped = `export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"; ${command}`;
+
+        client.exec(wrapped, (error, stream) => {
+            if (error) {
+                reject(error);
+                return;
+            }
 
             let stdout = "";
             let stderr = "";
+            let exitCode: number | null = null;
+            let exitSignal: string | null = null;
+            let stdoutEnded = false;
+            let stderrEnded = false;
 
-            stream.on("data", (data: Buffer) => {
-                stdout += data.toString();
-            });
+            const maybeFinish = () => {
+                if (!stdoutEnded || !stderrEnded) return;
 
-            stream.stderr.on("data", (data: Buffer) => {
-                stderr += data.toString();
-            });
-
-            stream.on("close", (code: number) => {
-                if (code !== 0) {
+                if (exitCode !== null && exitCode !== 0) {
                     reject(
                         new Error(
-                            `Remote command failed (${code}):\n${stderr || stdout}`
+                            `Remote command failed.\nExit code: ${exitCode}\nSignal: ${exitSignal ?? "undefined"}\nCOMMAND:\n${command}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`
+                        )
+                    );
+                    return;
+                }
+
+                if (exitCode === null) {
+                    reject(
+                        new Error(
+                            `Remote command ended without an exit code.\nCOMMAND:\n${command}\nSTDERR:\n${stderr}\nSTDOUT:\n${stdout}`
                         )
                     );
                     return;
                 }
 
                 resolve(stdout.trim());
+            };
+
+            stream.on("data", (data: Buffer) => {
+                const output = data.toString();
+                stdout += output;
+                process.stdout.write(`[Mac] ${output}`);
+            });
+
+            stream.stderr.on("data", (data: Buffer) => {
+                const output = data.toString();
+                stderr += output;
+                process.stderr.write(`[Mac Error] ${output}`);
+            });
+
+            stream.on("exit", (code: number | null, signal: string | null) => {
+                exitCode = code;
+                exitSignal = signal;
+                // Both streams may already be ended; try to finish.
+                maybeFinish();
+            });
+
+            stream.on("end", () => {
+                stdoutEnded = true;
+                maybeFinish();
+            });
+
+            stream.stderr.on("end", () => {
+                stderrEnded = true;
+                maybeFinish();
+            });
+
+            stream.on("error", (err: Error) => {
+                reject(err);
+            });
+
+            stream.on("close", () => {
+                // Fallback: if `end` never fired (rare), mark both ended.
+                stdoutEnded = true;
+                stderrEnded = true;
+                maybeFinish();
             });
         });
     });
@@ -124,7 +194,6 @@ function getSFTP(client: Client): Promise<SFTPWrapper> {
     });
 }
 
-
 function remoteMkdir(
     sftp: SFTPWrapper,
     directory: string
@@ -133,7 +202,11 @@ function remoteMkdir(
         sftp.stat(directory, (statError, stats) => {
             if (!statError) {
                 if (!stats.isDirectory()) {
-                    reject(new Error(`Remote path exists but is not a directory: ${directory}`));
+                    reject(
+                        new Error(
+                            `Remote path exists but is not a directory: ${directory}`
+                        )
+                    );
                     return;
                 }
 
@@ -147,8 +220,6 @@ function remoteMkdir(
                     return;
                 }
 
-                // Some SFTP servers return generic FAILURE if the
-                // directory was created already.
                 sftp.stat(directory, (retryError, retryStats) => {
                     if (!retryError && retryStats.isDirectory()) {
                         resolve();
@@ -160,7 +231,6 @@ function remoteMkdir(
         });
     });
 }
-
 
 async function uploadDirectory(
     sftp: SFTPWrapper,
@@ -206,6 +276,7 @@ async function downloadDirectory(
             else resolve(list);
         });
     });
+
     console.log(
         `[iOS Download] ${remote}`,
         entries.map((entry) => ({
@@ -213,6 +284,7 @@ async function downloadDirectory(
             directory: entry.attrs.isDirectory(),
         }))
     );
+
     for (const entry of entries) {
         const remotePath = path.posix.join(remote, entry.filename);
         const localPath = path.join(local, entry.filename);
@@ -255,12 +327,40 @@ async function findIOSTemplate(bin: string): Promise<string> {
         `Could not find iOS template in binary directory: ${bin}`
     );
 }
-export type BuildIOSResult = {
-    localPath: string;
-    remotePath: string;
-    bundleId: string;
-};
 
+const REMOTE_BUILD_SCRIPT = `#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_DIR="$1"
+CONFIGURATION="$2"
+DERIVED_DATA="$3"
+
+cd "$PROJECT_DIR"
+
+XCODEGEN="$(command -v xcodegen || true)"
+if [ -z "$XCODEGEN" ] && [ -x /opt/homebrew/bin/xcodegen ]; then
+  XCODEGEN=/opt/homebrew/bin/xcodegen
+fi
+if [ -z "$XCODEGEN" ] && [ -x /usr/local/bin/xcodegen ]; then
+  XCODEGEN=/usr/local/bin/xcodegen
+fi
+if [ -z "$XCODEGEN" ]; then
+  echo "XcodeGen not found. Checked PATH, /opt/homebrew/bin, /usr/local/bin." >&2
+  exit 1
+fi
+
+echo "Using XcodeGen: $XCODEGEN"
+"$XCODEGEN" generate
+
+xcodebuild \\
+  -project Vader.xcodeproj \\
+  -scheme Vader \\
+  -destination 'generic/platform=iOS Simulator' \\
+  -configuration "$CONFIGURATION" \\
+  -derivedDataPath "$DERIVED_DATA" \\
+  CODE_SIGNING_ALLOWED=NO \\
+  build
+`;
 
 export async function buildIOS(
     {
@@ -272,7 +372,6 @@ export async function buildIOS(
     DEVMODE: boolean = false,
     ServerUrl?: string
 ): Promise<BuildIOSResult> {
-
     console.log(bin, projectRoot);
 
     const ios = config.platforms?.ios;
@@ -346,12 +445,19 @@ export async function buildIOS(
     try {
         console.log("Preparing iOS build...");
 
-        // Stage native template.
+        // ----------------------------
+        // Stage native template
+        // ----------------------------
+
         const template = await findIOSTemplate(bin);
 
         await fs.cp(template, projectDirectory, {
             recursive: true,
         });
+
+        // ----------------------------
+        // Generate Info.plist
+        // ----------------------------
 
         const infoPlistPath = path.join(
             projectDirectory,
@@ -366,52 +472,6 @@ export async function buildIOS(
 <plist version="1.0">
 <dict/>
 </plist>`,
-            "utf8"
-        );
-        const projectYml = `
-name: Vader
-
-options:
-  bundleIdPrefix: com.vaderjs
-  deploymentTarget:
-    iOS: "17.0"
-
-targets:
-  Vader:
-    type: application
-    platform: iOS
-
-    sources:
-      - path: ./Vader
-        type: group
-
-    info:
-      path: Vader/Info.plist
-      properties:
-        CFBundleDisplayName: ${JSON.stringify(appName)}
-        VADER_DEV_MODE: ${DEVMODE}
-        VADER_DEV_SERVER_URL: ${JSON.stringify(DEVMODE ? ServerUrl ?? "" : "")}
-        NSAppTransportSecurity:
-                NSAllowsLocalNetworking: true
-                NSAllowsArbitraryLoads: ${DEVMODE ? "true" : "false"}
-
-    settings:
-      base:
-        PRODUCT_NAME: Vader
-        SWIFT_VERSION: "5.0"
-        TARGETED_DEVICE_FAMILY: "1,2" 
-        PRODUCT_BUNDLE_IDENTIFIER: ${JSON.stringify(bundleId)}
-        MARKETING_VERSION: ${JSON.stringify(version)}
-        CURRENT_PROJECT_VERSION: "${buildNumber}"
-        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
-        CODE_SIGNING_ALLOWED: NO
-`;
-
-
-        await fs.writeFile(
-            path.join(projectDirectory, "project.yml"),
-            projectYml,
             "utf8"
         );
 
@@ -460,17 +520,15 @@ targets:
 
                 for (const entry of entries) {
                     const fullPath = path.join(directory, entry.name);
-                    const relativePath = path.relative(
-                        appResources,
-                        fullPath
-                    );
 
                     if (entry.isDirectory()) {
                         files.push(
                             ...await getDirectoryFiles(fullPath)
                         );
                     } else {
-                        files.push(relativePath);
+                        files.push(
+                            path.relative(appResources, fullPath)
+                        );
                     }
                 }
 
@@ -491,8 +549,84 @@ targets:
                 );
             }
 
+            if (
+                !copiedFiles.includes("index.html")
+            ) {
+                throw new Error(
+                    "Frontend dist directory does not contain index.html."
+                );
+            }
+
             console.log("Web application copied into iOS resources.");
         }
+
+        // ----------------------------
+        // Generate XcodeGen project
+        // ----------------------------
+
+        const projectYml = `
+name: Vader
+
+options:
+  bundleIdPrefix: com.vaderjs
+  deploymentTarget:
+    iOS: "17.0"
+
+targets:
+  Vader:
+    type: application
+    platform: iOS
+
+    sources:
+      - path: ./Vader
+        excludes:
+          - Resources
+
+      - path: ./Vader/Resources/App
+        type: folder
+        buildPhase: resources
+
+    info:
+      path: Vader/Info.plist
+      properties:
+        CFBundleDisplayName: ${JSON.stringify(appName)}
+        VADER_DEV_MODE: ${DEVMODE}
+        VADER_DEV_SERVER_URL: ${JSON.stringify(DEVMODE ? ServerUrl ?? "" : "")}
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: ${DEVMODE ? "true" : "false"}
+
+    settings:
+      base:
+        PRODUCT_NAME: Vader
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        PRODUCT_BUNDLE_IDENTIFIER: ${JSON.stringify(bundleId)}
+        MARKETING_VERSION: ${JSON.stringify(version)}
+        CURRENT_PROJECT_VERSION: "${buildNumber}"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        CODE_SIGNING_ALLOWED: NO
+`;
+
+        await fs.writeFile(
+            path.join(projectDirectory, "project.yml"),
+            projectYml,
+            "utf8"
+        );
+
+        // Write the remote build script next to project.yml so it is uploaded
+        // with the project and can be run/debugged manually on the Mac.
+        const localBuildScript = path.join(
+            projectDirectory,
+            "build.sh"
+        );
+
+        await fs.writeFile(
+            localBuildScript,
+            REMOTE_BUILD_SCRIPT,
+            "utf8"
+        );
 
         // ----------------------------
         // Connect to remote Mac
@@ -523,7 +657,9 @@ targets:
         const remoteProject = path.posix.join(
             remoteBase,
             "projects",
-            path.basename(projectRoot)
+            path.posix.basename(
+                projectRoot.replace(/\\/g, "/")
+            )
         );
 
         const remoteDerivedData = path.posix.join(
@@ -533,6 +669,7 @@ targets:
         );
 
         console.log("[iOS Paths]", {
+            homeDirectory,
             remoteBase,
             remoteProject,
             remoteDerivedData,
@@ -555,6 +692,7 @@ targets:
             client,
             `mkdir -p ${escapeShell(remoteProject)}`
         );
+
         await uploadDirectory(
             sftp,
             projectDirectory,
@@ -567,24 +705,19 @@ targets:
         // Generate and compile
         // ----------------------------
 
-        console.log("Generating Xcode project...");
+        console.log("Generating Xcode project and building...");
+
+        const remoteBuildScript = path.posix.join(
+            remoteProject,
+            "build.sh"
+        );
 
         const remoteCommand = [
-            `cd ${escapeShell(remoteProject)}`,
-            "/usr/local/bin/xcodegen generate",
-            [
-                "xcodebuild",
-                "-project Vader.xcodeproj",
-                "-scheme Vader",
-                "-destination 'generic/platform=iOS Simulator'",
-                `-configuration ${escapeShell(configuration)}`,
-                `-derivedDataPath ${escapeShell(remoteDerivedData)}`,
-                "CODE_SIGNING_ALLOWED=NO",
-                "build",
-            ].join(" "),
+            `chmod +x ${escapeShell(remoteBuildScript)}`,
+            `bash ${escapeShell(remoteBuildScript)} ${escapeShell(remoteProject)} ${escapeShell(configuration)} ${escapeShell(remoteDerivedData)}`,
         ].join(" && ");
 
-        console.log("Running Xcode build on Mac...");
+        console.log("[iOS Remote Command]", remoteCommand);
 
         await executeRemote(client, remoteCommand);
 
@@ -604,7 +737,7 @@ targets:
 
         const remoteAppContents = await executeRemote(
             client,
-            `find ${escapeShell(remoteApp)} -maxdepth 2 -print`
+            `find ${escapeShell(remoteApp)} -maxdepth 3 -print`
         );
 
         console.log("[iOS Compiled App]", remoteAppContents);
@@ -634,21 +767,32 @@ targets:
 
         console.log("[iOS Downloaded App]", downloadedApp);
 
-        if (!DEVMODE && !downloadedApp.includes("App")) {
-            throw new Error(
-                "iOS application downloaded without its App resources directory."
+        if (!DEVMODE) {
+            const indexPath = path.join(
+                outputApp,
+                "App",
+                "index.html"
             );
+
+            const indexExists = await fs.stat(indexPath).then(
+                (stat) => stat.isFile(),
+                () => false
+            );
+
+            if (!indexExists) {
+                throw new Error(
+                    `iOS application is missing App/index.html. Downloaded entries: ${downloadedApp.join(", ")}`
+                );
+            }
         }
 
         console.log("iOS application downloaded.");
 
-        // Return both paths.
         return {
             localPath: outputApp,
             remotePath: remoteApp,
             bundleId,
         };
-
     } finally {
         client?.end();
 
@@ -658,4 +802,3 @@ targets:
         });
     }
 }
-

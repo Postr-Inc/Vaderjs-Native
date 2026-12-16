@@ -115,6 +115,7 @@ export async function iosDev(bin: string) {
 
         console.log("[iOS Info.plist]", plist);
         logger.success(`iOS application launched: ${output.trim()}`);
+        
     } finally {
         client.end();
     }
